@@ -21,9 +21,9 @@ export function readInput(): Input {
   const viewToggle = viewHeldNow && !viewHeld;
   viewHeld = viewHeldNow;
   return {
-    throttle: Math.max(key('KeyW', 'ArrowUp'), pad?.buttons[7]?.value ?? 0, deadzone(-stick.y)), // RT, drag up
-    brake: Math.max(key('KeyS', 'ArrowDown'), pad?.buttons[6]?.value ?? 0, deadzone(stick.y)), // LT, drag down; brakes while rolling forward, reverses once stopped
-    steer: stronger(stronger(key('KeyA', 'ArrowLeft') - key('KeyD', 'ArrowRight'), -deadzone(pad?.axes[0] ?? 0)), -deadzone(stick.x)),
+    throttle: Math.max(key('KeyW', 'KeyI', 'ArrowUp'), pad?.buttons[7]?.value ?? 0, deadzone(-stick.y)), // RT, drag up
+    brake: Math.max(key('KeyS', 'KeyK', 'ArrowDown'), pad?.buttons[6]?.value ?? 0, deadzone(stick.y)), // LT, drag down; brakes while rolling forward, reverses once stopped
+    steer: stronger(stronger(key('KeyA', 'KeyJ', 'ArrowLeft') - key('KeyD', 'KeyL', 'ArrowRight'), -deadzone(pad?.axes[0] ?? 0)), -deadzone(stick.x)),
     viewToggle,
   };
 }
