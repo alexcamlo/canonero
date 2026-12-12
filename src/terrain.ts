@@ -1,7 +1,7 @@
 import { createNoise2D } from 'simplex-noise';
 
 // mulberry32 seeded from an FNV-1a hash of the seed string
-function prng(seed: string) {
+export function prng(seed: string) {
   let a = 2166136261;
   for (let i = 0; i < seed.length; i++) a = Math.imul(a ^ seed.charCodeAt(i), 16777619);
   return () => {
@@ -12,7 +12,7 @@ function prng(seed: string) {
   };
 }
 
-const smooth = (t: number) => {
+export const smooth = (t: number) => {
   t = Math.max(0, Math.min(1, t));
   return t * t * (3 - 2 * t);
 };
@@ -33,8 +33,8 @@ export function regionWeights(seed: string) {
 }
 
 // Per-region sand tones (sRGB 0-1).
-const GROUND = [[0.93, 0.72, 0.47], [0.92, 0.6, 0.33], [0.9, 0.5, 0.25]];
-const LOOSE = { tone: [0.97, 0.84, 0.66], mix: 0.3 }; // loose sand reads paler, like fresh slip-face sand
+const GROUND = [[0.86, 0.66, 0.44], [0.84, 0.58, 0.36], [0.82, 0.5, 0.3]]; // measured-sand-like albedo, not poster orange
+const LOOSE = { tone: [0.9, 0.76, 0.58], mix: 0.3 }; // loose sand reads paler, like fresh slip-face sand
 
 // Ground colour at world (x, z): region palettes blended by weight, paled by softness so soft sand can be read.
 export function createGroundColor(seed: string) {
@@ -100,12 +100,12 @@ export function createHeight(seed: string) {
   };
 }
 
-// ?seed= from the URL, or a fresh random one written back so the desert can be shared/reloaded.
-export function seedFromUrl() {
+// An explicit seed takes precedence over the last drive. Keep the world shareable.
+export function seedFromUrl(resume?: string) {
   const url = new URL(location.href);
   let seed = url.searchParams.get('seed');
   if (!seed) {
-    seed = Math.random().toString(36).slice(2, 8);
+    seed = resume ?? Math.random().toString(36).slice(2, 8);
     url.searchParams.set('seed', seed);
     history.replaceState(null, '', url);
   }

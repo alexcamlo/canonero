@@ -67,7 +67,7 @@ export function createRadio() {
     } else next();
   });
   addEventListener('keydown', (e) => {
-    if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || document.querySelector('dialog[open]')) return;
     if (e.code === 'KeyR') on ? stop() : play();
     if (e.code === 'KeyN') next();
   });
@@ -76,4 +76,5 @@ export function createRadio() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && on) stop('Radio paused — tap to resume');
   });
+  return { setVolume(value: number) { audio.volume = value; } };
 }

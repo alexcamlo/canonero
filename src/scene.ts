@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { Sky } from 'three/addons/objects/Sky.js';
 
 // t = time of day 0..1: 0 midnight, 0.25 sunrise, 0.5 noon, 0.75 sunset.
 export const DAY = {
@@ -42,19 +43,24 @@ export function skyAt(t: number) {
   };
 }
 
-export function createScene() {
+// Desert air: dusty (high turbidity), few clouds. Haze is the fog colour, melting terrain into the sky's horizon.
+const ATMOSPHERE = { turbidity: 8, rayleigh: 1.5, mie: 0.006, mieG: 0.8, clouds: 0.15, skyGain: 0.45, fogDensity: 0.0032, exposure: 0.9, envEvery: 2 };
+
+export function createScene(savedTime?: number) {
   const renderer = new THREE.WebGLRenderer({ antialias: true });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
   renderer.setSize(innerWidth, innerHeight);
   renderer.shadowMap.enabled = true;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = ATMOSPHERE.exposure;
   document.body.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  const fog = new THREE.Fog(0, 250, 650); // haze only toward the far chunk ring's edge (~680 m), in the horizon colour so terrain melts into the sky
+  const fog = new THREE.FogExp2(0, ATMOSPHERE.fogDensity); // aerial haze; ~99% opaque by the far chunk ring (~650 m)
   scene.fog = fog;
   const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 1000);
 
-  const hemi = new THREE.HemisphereLight();
+  const hemi = new THREE.HemisphereLight(); // night fill only: by day the sky's environment map lights everything
   scene.add(hemi);
 
   const sun = new THREE.DirectionalLight(); // the moon too, at night: still the only shadow caster
@@ -63,39 +69,52 @@ export function createScene() {
   Object.assign(sun.shadow.camera, { left: -40, right: 40, top: 40, bottom: -40, near: 1, far: 200 });
   sun.shadow.camera.updateProjectionMatrix();
   sun.shadow.bias = -0.0005;
+  sun.shadow.normalBias = 0.042;
+  sun.shadow.radius = 3;
   scene.add(sun, sun.target);
 
-  const uniforms = { horizon: { value: new THREE.Color() }, zenith: { value: new THREE.Color() }, sunDir: { value: new THREE.Vector3() }, stars: { value: 0 } };
-  const sky = new THREE.Mesh(
-    new THREE.SphereGeometry(900, 32, 16),
-    new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      depthWrite: false,
-      uniforms,
-      vertexShader: `
-        varying vec3 vDir;
-        void main() {
-          vDir = normalize(position);
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }`,
-      fragmentShader: `
-        uniform vec3 horizon, zenith, sunDir;
-        uniform float stars;
-        varying vec3 vDir;
-        void main() {
-          vec3 dir = normalize(vDir);
-          vec3 col = mix(horizon, zenith, pow(max(dir.y, 0.0), 0.8));
-          float sun = max(dot(dir, sunDir), 0.0);
-          col += vec3(1.0, 0.6, 0.3) * (pow(sun, 8.0) * 0.35 + pow(sun, 800.0) * 2.0);
-          // Stars: a sparse hash over direction cells; the moon: a pale disc opposite the sun.
-          float star = step(0.9985, fract(sin(dot(floor(dir * 300.0), vec3(12.9898, 78.233, 45.164))) * 43758.5453));
-          col += stars * (star * smoothstep(0.0, 0.2, dir.y) * 0.8 + smoothstep(0.99996, 0.99998, dot(dir, -sunDir)) * vec3(0.8, 0.85, 0.95));
-          gl_FragColor = vec4(col, 1.0);
-          #include <colorspace_fragment>
-        }`,
-    }),
-  );
+  // Preetham sky, extended with stars, the moon, and a horizon haze band in the fog colour.
+  const sky = new Sky();
+  sky.scale.setScalar(900);
+  const material = sky.material as THREE.ShaderMaterial;
+  const uniforms = material.uniforms;
+  Object.assign(uniforms, { storm: { value: 0 }, haze: { value: new THREE.Color() }, stars: { value: 0 }, skyGain: { value: ATMOSPHERE.skyGain }, moonDir: { value: new THREE.Vector3() } });
+  uniforms.turbidity.value = ATMOSPHERE.turbidity;
+  uniforms.rayleigh.value = ATMOSPHERE.rayleigh;
+  uniforms.mieCoefficient.value = ATMOSPHERE.mie;
+  uniforms.mieDirectionalG.value = ATMOSPHERE.mieG;
+  uniforms.cloudCoverage.value = ATMOSPHERE.clouds;
+  const tail = 'gl_FragColor = vec4( texColor, 1.0 );';
+  if (!material.fragmentShader.includes(tail)) throw new Error('Sky shader changed: update the haze/star patch');
+  material.fragmentShader = 'uniform vec3 haze, moonDir;\nuniform float stars, skyGain, storm;\n' + material.fragmentShader.replace(tail, `
+    texColor *= skyGain;
+    texColor += stars * mix(vec3(0.018, 0.034, 0.071), vec3(0.002, 0.004, 0.016), smoothstep(0.0, 0.86, direction.y));
+    float star = step(0.9985, fract(sin(dot(floor(direction * 300.0), vec3(12.9898, 78.233, 45.164))) * 43758.5453));
+    texColor += stars * (star * smoothstep(0.0, 0.2, direction.y) * 0.8 + smoothstep(0.99996, 0.99998, dot(direction, moonDir)) * vec3(0.8, 0.85, 0.95));
+    texColor = mix(texColor, haze, 1.0 - smoothstep(-0.02, 0.15, direction.y));
+    texColor = mix(texColor, haze, storm * (0.97 - 0.38 * max(0.0, direction.y)));
+    ${tail}`);
   scene.add(sky);
+
+  // The sky (and a sand floor lit by the sun) baked into an environment map: diffuse sky light and reflections.
+  const envScene = new THREE.Scene();
+  const envSky = new THREE.Mesh(sky.geometry, material);
+  envSky.scale.setScalar(900);
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(900, 16).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ fog: false }));
+  floor.position.y = -2;
+  envScene.add(envSky, floor);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const sand = new THREE.Color(0.8, 0.6, 0.4).convertSRGBToLinear();
+  let envTarget: THREE.WebGLRenderTarget | undefined;
+  let envAge = Infinity;
+  function bakeEnvironment(s: ReturnType<typeof skyAt>) {
+    uniforms.showSunDisc.value = 0; // the sun's energy comes from the directional light
+    floor.material.color.copy(s.light).multiplyScalar(s.lightIntensity * Math.max(s.lightDir.y, 0) / Math.PI).multiply(sand);
+    envTarget?.dispose();
+    envTarget = pmrem.fromScene(envScene, 0, 0.1, 1000, { size: 128 });
+    scene.environment = envTarget.texture;
+    uniforms.showSunDisc.value = 1;
+  }
 
   addEventListener('resize', () => {
     camera.aspect = innerWidth / innerHeight;
@@ -104,31 +123,40 @@ export function createScene() {
   });
 
   const param = Number(new URL(location.href).searchParams.get('time') ?? NaN); // ?time=0.x starts elsewhere in the cycle
-  let t = Number.isFinite(param) ? ((param % 1) + 1) % 1 : Math.random(); // random time of day each load
+  let t = Number.isFinite(param) ? ((param % 1) + 1) % 1 : savedTime ?? DAY.start;
+  const airborne = new THREE.Color(0xe4ac76);
 
   // Advance the clock, light the scene for it, and keep sky and the shadow frustum centred on whatever we're looking at.
   // Returns the headlight level.
-  function update(dt: number, focus: THREE.Vector3) {
+  function update(dt: number, focus: THREE.Vector3, storm = 0) {
     t = (t + dt / DAY.length) % 1;
     const s = skyAt(t);
     sun.color.copy(s.light);
-    sun.intensity = s.lightIntensity;
+    sun.intensity = s.lightIntensity * (1 - 0.72 * storm);
     hemi.color.copy(s.hemiSky);
     hemi.groundColor.copy(s.hemiGround);
-    hemi.intensity = s.hemiIntensity;
-    fog.color.copy(s.horizon);
-    uniforms.horizon.value.copy(s.horizon);
-    uniforms.zenith.value.copy(s.zenith);
-    uniforms.sunDir.value.copy(s.sunDir);
+    hemi.intensity = s.hemiIntensity * (1 - THREE.MathUtils.smoothstep(s.sunDir.y, -0.15, 0.05)) + 0.34 + 0.25 * storm;
+    renderer.toneMappingExposure = ATMOSPHERE.exposure * (1 - 0.45 * THREE.MathUtils.smoothstep(s.sunDir.y, 0.25, 0.8)); // the eye adapts to the high sun
+    fog.density = ATMOSPHERE.fogDensity + storm * storm * 0.029;
+    fog.color.copy(s.horizon).lerp(airborne, storm * (1 - s.lamps * 0.92));
+    uniforms.haze.value.copy(fog.color);
+    uniforms.storm.value = storm;
+    uniforms.turbidity.value = ATMOSPHERE.turbidity + storm * 9;
+    uniforms.sunPosition.value.copy(s.sunDir);
+    uniforms.moonDir.value.copy(s.sunDir).negate();
     uniforms.stars.value = s.stars;
+    uniforms.time.value += dt;
     sky.position.copy(camera.position);
     sun.target.position.copy(focus);
     sun.position.copy(focus).addScaledVector(s.lightDir, 100);
-    return s.lamps;
+    if ((envAge += dt) >= ATMOSPHERE.envEvery) {
+      envAge = 0;
+      bakeEnvironment(s);
+    }
+    return Math.max(s.lamps, storm * 0.78);
   }
 
-  // Ambient sky and sand bounce follow the clock, rather than a frozen startup reflection.
   update(0, new THREE.Vector3());
 
-  return { renderer, scene, camera, update };
+  return { renderer, scene, camera, update, time: () => t };
 }

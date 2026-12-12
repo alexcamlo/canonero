@@ -12,11 +12,6 @@
       #hud { top: 16px; left: 16px; display: flex; gap: 20px; }
       #hud-warning { top: 16px; right: 16px; opacity: 0; }
       body { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-      body:has(#touch) #hud-warning { top: 64px; } /* below the Flip and View buttons */
-      #touch button { position: fixed; top: calc(12px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); width: 60px; height: 40px; padding: 0; border: 0; border-radius: 12px; background: rgba(255, 244, 224, 0.28); color: #fff4e0; font: 600 13px system-ui, sans-serif; text-shadow: 0 1px 4px rgba(80, 40, 10, 0.5); touch-action: none; -webkit-tap-highlight-color: transparent; cursor: pointer; }
-      #touch button + button { right: calc(80px + env(safe-area-inset-right)); } /* View, left of Flip */
-      #touch #radio { right: calc(148px + env(safe-area-inset-right)); }
-      #touch #radio[aria-pressed="true"] { background: rgba(255, 244, 224, 0.5); }
       #radio-track { top: calc(92px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); max-width: calc(100% - 24px); line-height: 1.4; text-align: right; opacity: 0; }
       @media (max-width: 600px) {
         body:has(#touch) #hud { top: calc(64px + env(safe-area-inset-top)); }
@@ -24,14 +19,66 @@
         #radio-track { top: calc(120px + env(safe-area-inset-top)); }
       }
       @media (prefers-reduced-motion: reduce) { #radio-track { transition: none; } }
-      #touch kbd { font: inherit; opacity: 0.6; }
       @media (pointer: coarse) { #touch kbd { display: none; } } /* no keyboard on phones */
-      #touch button:active { background: rgba(255, 244, 224, 0.5); }
-      #touch .ring { position: fixed; left: -60px; top: -60px; width: 120px; height: 120px; border-radius: 50%; border: 2px solid rgba(255, 244, 224, 0.5); opacity: 0; pointer-events: none; transition: opacity 0.2s; }
-      #touch .knob { position: absolute; left: 36px; top: 36px; width: 48px; height: 48px; border-radius: 50%; background: rgba(255, 244, 224, 0.5); }
+      .ring { position: fixed; left: -60px; top: -60px; width: 120px; height: 120px; border-radius: 50%; border: 2px solid rgba(255, 244, 224, 0.5); opacity: 0; pointer-events: none; transition: opacity 0.2s; }
+      .ring .knob { position: absolute; left: 36px; top: 36px; width: 48px; height: 48px; border-radius: 50%; background: rgba(255, 244, 224, 0.5); }
     </style>
+    <link rel="stylesheet" href="/src/expedition.css" />
   </head>
   <body>
+    <div id="notice" role="status"></div>
+    <div id="bearing" hidden><span aria-hidden="true">↑</span><strong></strong></div>
+    <dialog id="menu" aria-labelledby="menu-title">
+      <header>
+        <div><small id="drive-info">Drive paused</small><h1 id="menu-title">Cañonero</h1></div>
+        <button data-close class="close" aria-label="Resume driving" autofocus>×</button>
+      </header>
+      <div class="tools">
+        <button id="open-map"><svg viewBox="0 0 24 24"><path d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16m6-14v16"/></svg>Trail map <kbd>M</kbd></button>
+        <button id="open-photo"><svg viewBox="0 0 24 24"><path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/></svg>Photo <kbd>P</kbd></button>
+        <button id="boards"><svg viewBox="0 0 24 24"><path d="M3 7h18v10H3zM7 10v4m5-4v4m5-4v4"/></svg><span>Boards</span><kbd>B</kbd></button>
+        <button id="reset"><svg viewBox="0 0 24 24"><path d="M3 17 10 6l4 6 2-3 5 8zM3 20h18"/></svg>Firm ground <kbd>T</kbd></button>
+      </div>
+      <div class="levels">
+        <label>Vehicle &amp; wind <input type="range" min="0" max="100" id="effects-level" /><output for="effects-level"></output></label>
+        <label>Radio <input type="range" min="0" max="100" id="radio-level" /><output for="radio-level"></output></label>
+      </div>
+      <details>
+        <summary>Driving controls</summary>
+        <p>Steer with A / D. Hold W for power or tap to ease forward. S brakes, then reverses. Arrow keys and IJKL also work.</p>
+        <p>V changes view. F rights the truck. R toggles radio and N skips a track. On soft sand, rock gently back and forth or stop and use the boards.</p>
+        <p>On touchscreens, drag anywhere to drive. On a controller use the left stick and triggers, View for cameras, X for boards, B to flip, Y for map, A for photos and Start to pause.</p>
+        <p>Use the D-pad to move through the menu or choose a destination on the map. A selects and B returns to driving.</p>
+      </details>
+      <footer><span id="save-status" role="status"></span><button id="new-drive">New drive ↗</button></footer>
+    </dialog>
+    <dialog id="map" aria-labelledby="map-title">
+      <header>
+        <div><small id="map-caption"></small><h2 id="map-title">Trail map</h2></div>
+        <select id="places" aria-label="Find a destination"></select>
+        <button data-close class="close" aria-label="Close trail map">×</button>
+      </header>
+      <div class="sheet">
+        <canvas tabindex="0" id="atlas" aria-label="Exploration map. Drag or use arrows to pan. Select a point or press Enter to set a waypoint at the centre." autofocus></canvas>
+        <div id="map-center" aria-hidden="true"></div>
+        <div class="zoom">
+          <button id="map-in" aria-label="Zoom into map">+</button>
+          <button id="map-out" aria-label="Zoom out of map">−</button>
+          <button id="locate" aria-label="Centre on truck"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/><circle cx="12" cy="12" r="1"/></svg></button>
+        </div>
+      </div>
+      <footer><span id="map-status" role="status"></span><button id="clear-pin">Clear pin</button><button id="navigate" data-close>Drive →</button></footer>
+    </dialog>
+    <dialog id="photo" aria-label="Photo mode">
+      <div id="orbit" tabindex="0" aria-label="Drag or use arrows to orbit. Zoom with plus and minus. Press Enter to take a photo." autofocus></div>
+      <header><span>Photo mode</span><button data-close class="close" aria-label="Exit photo mode">×</button></header>
+      <div class="camera-controls">
+        <button id="photo-out" aria-label="Zoom photo out">−</button>
+        <button id="capture" aria-label="Save photo as PNG"></button>
+        <button id="photo-in" aria-label="Zoom photo in">+</button>
+      </div>
+      <span id="photo-status" role="status">Drag to orbit · tap the shutter to save</span>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

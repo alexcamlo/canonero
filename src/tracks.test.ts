@@ -18,7 +18,7 @@ function setup(soft = 1, slope = 0) {
     },
   } as unknown as ReturnType<typeof createTruck>;
   const tracks = createTracks(scene, truck, (_x, z) => z * slope, () => soft, createGroundColor('dune'));
-  const mesh = scene.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshLambertMaterial>;
+  const mesh = scene.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
   return { tracks, point, mesh, contact: (value: boolean) => { touching = value; } };
 }
 
@@ -99,4 +99,19 @@ test('terrain samplers can reuse output buffers without changing their values', 
     expect(color(x, z, soft(x, z), out)).toBe(out);
     expect(out).toEqual(color(x, z, soft(x, z)));
   }
+});
+
+test('reloading restores the track position and leaves breaks between airborne stretches', () => {
+  const { tracks, point, contact } = setup();
+  for (let i = 0; i < 10; i++) {
+    point.x = i;
+    contact(i !== 5);
+    tracks.update(i, [0.2]);
+  }
+  const fresh = setup();
+  fresh.tracks.restore(tracks.snapshot());
+  const position = fresh.mesh.geometry.getAttribute('position');
+  expect(position.getX(0)).toBeCloseTo(0);
+  expect(position.getX(24)).toBeCloseTo(6);
+  expect(position.getX(40)).toBeCloseTo(9);
 });

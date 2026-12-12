@@ -1,13 +1,22 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { setHoodView, updateChaseCamera, updateHoodCamera } from './camera';
+import { createCameraRig } from './camera';
 import { createChunks } from './chunks';
+import { detailTruck } from './details';
+import { createDust } from './dust';
+import { createExpedition } from './expedition';
+import { createJournal, latestSeed, loadJourney, saveJourney } from './journey';
 import { createHud } from './hud';
-import { readInput } from './input';
+import { readInput, releaseInput } from './input';
 import { createRadio } from './radio';
 import { createScene } from './scene';
-import { createGroundColor, createHeight, createSoftness, findFlatSpot, seedFromUrl } from './terrain';
+import { createLandscape, LAND } from './landscape';
+import { createScenery } from './scenery';
+import { createMirrors } from './mirrors';
+import { createSound, engineSpeed } from './sound';
+import { createWeather } from './weather';
+import { findFlatSpot, seedFromUrl } from './terrain';
 import { createTouchControls } from './touch';
 import { createTracks } from './tracks';
 import { createTruck } from './truck';
@@ -22,45 +31,91 @@ const { scene: model } = await new GLTFLoader().loadAsync(new URL('models/prado-
 const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
 world.timestep = STEP;
 
-const { renderer, scene, camera, update } = createScene();
+const seed = seedFromUrl(latestSeed());
+const saved = loadJourney(seed);
+const { renderer, scene, camera, update, time } = createScene(saved?.clock);
+const landscape = createLandscape(seed);
+const { height, softness, groundColor } = landscape;
+const spawn = findFlatSpot(height, softness, 0, 0, 150, 10);
+const start = saved ? new THREE.Vector3().fromArray(saved.truck.position) : new THREE.Vector3(spawn.x, height(spawn.x, spawn.z) + 1.5, spawn.z);
+const chunks = createChunks(world, scene, height, groundColor, landscape);
+chunks.update(start, Infinity);
 
-const seed = seedFromUrl();
-const height = createHeight(seed);
-const softness = createSoftness(height);
-const groundColor = createGroundColor(seed);
-const chunks = createChunks(world, scene, height, groundColor);
-chunks.update(new THREE.Vector3(), Infinity);
-
-const spawn = findFlatSpot(height, softness, 0, 0, 150, 10); // the origin can sit on a mega-dune's face
-const truck = createTruck(world, scene, new THREE.Vector3(spawn.x, height(spawn.x, spawn.z) + 1.5, spawn.z), softness, model);
+const truck = createTruck(world, scene, start, softness, model, saved?.truck);
+// Settle a new vehicle onto its springs before showing the first frame.
+// A resumed drive may be airborne or mid-turn and must keep its momentum.
+if (!saved) {
+  const idle = { throttle: 0, brake: 0, steer: 0 };
+  for (let i = 0; i < 72; i++) {
+    truck.update(idle, STEP);
+    world.step();
+  }
+}
+truck.render(1);
+const details = detailTruck(truck, scene);
+const mirrors = createMirrors(truck, scene, renderer);
+const rig = createCameraRig(camera, truck, height, saved?.view);
+const weather = createWeather(seed, saved?.elapsed);
+const scenery = createScenery(seed, world, scene, landscape, spawn);
+const dust = createDust(scene, truck, landscape);
 const tracks = createTracks(scene, truck, height, softness, groundColor);
+if (saved) tracks.restore(saved.tracks);
+const journal = createJournal(saved?.journal);
 const hud = createHud();
 createTouchControls();
-createRadio();
+const sound = createSound();
+const radio = createRadio();
 const fwd = new THREE.Vector3();
-camera.position.set(spawn.x - 10, height(spawn.x - 10, spawn.z) + 4, spawn.z);
-let hood = false;
-const toggleView = () => setHoodView(camera, (hood = !hood));
-
-addEventListener('keydown', (e) => {
-  if (e.repeat) return;
-  if (e.code === 'KeyF') truck.flip();
-  if (e.code === 'KeyV') toggleView();
-  if (e.code === 'KeyT') {
+const ui = createExpedition({
+  seed, land: landscape, journal: journal.data, rig, truck, save, survey: scenery.survey,
+  volume(vehicle, music) { sound.setVolume(vehicle); radio.setVolume(music); },
+  reset() {
     const p = truck.body.translation();
     const spot = findFlatSpot(height, softness, p.x, p.z);
     truck.reset(spot.x, spot.z, height(spot.x, spot.z));
-  }
+  },
 });
+if (saved) ui.notify('Drive resumed · ' + LAND[landscape.region(start.x, start.z)]);
+else ui.notify(matchMedia('(pointer: coarse)').matches ? 'Drag to drive · pause for photos and recovery' : 'WASD to drive · M map · P photo · Esc controls');
+
+let lastSave = weather.wind.time;
+function save() {
+  lastSave = weather.wind.time;
+  return saveJourney({
+    version: 1, seed, clock: time(), elapsed: lastSave, view: rig.view(),
+    truck: truck.snapshot(), journal: journal.data, tracks: tracks.snapshot(),
+  });
+}
 
 let acc = 0;
 let last = performance.now();
+document.addEventListener('visibilitychange', () => {
+  last = performance.now();
+  if (document.hidden) {
+    releaseInput();
+    save();
+  }
+});
+addEventListener('pagehide', save);
+
+let storageWarned = false;
+let paused = false;
+let resized = false;
+addEventListener('resize', () => { resized = true; });
 renderer.setAnimationLoop((now) => {
-  const dt = Math.min((now - last) / 1000, 0.25); // clamp so a stalled tab doesn't spiral
+  const elapsed = THREE.MathUtils.clamp((now - last) / 1000, 0, 0.25);
   last = now;
+  if (document.hidden) return;
+  const input = readInput(elapsed);
+  ui.controller(input.pad, elapsed);
+  const photo = ui.mode() === 'photo';
+  const stopped = ui.mode() !== 'drive';
+  // A static menu needs no GPU work after the first paused frame.
+  if (stopped && paused && !photo && !resized) return;
+  paused = stopped && !photo;
+  resized = false;
+  const dt = stopped ? 0 : elapsed;
   acc += dt;
-  const input = readInput();
-  if (input.viewToggle) toggleView();
   while (acc >= STEP) {
     truck.update(input, STEP);
     world.step();
@@ -68,13 +123,36 @@ renderer.setAnimationLoop((now) => {
   }
 
   truck.render(acc / STEP);
-  fwd.set(1, 0, 0).applyQuaternion(truck.body.rotation()); // truck forward is +x
+  fwd.set(1, 0, 0).applyQuaternion(truck.mesh.quaternion);
   const state = truck.state();
-  hud.update(state, fwd.x, fwd.z, dt);
-  tracks.update(now / 1000, state.sinkage);
-  chunks.update(truck.mesh.position);
-  if (hood) updateHoodCamera(camera, truck.mesh, dt);
-  else updateChaseCamera(camera, truck.mesh, dt, height);
-  truck.headlights(update(dt, truck.mesh.position));
+  const wind = weather.update(dt);
+  const center = truck.mesh.position;
+  if (!stopped) {
+    hud.update(state, fwd.x, fwd.z, dt);
+    tracks.update(wind.time, state.sinkage);
+    chunks.update(center);
+  }
+  rig.update(dt, photo);
+  const level = update(dt, center, wind.storm);
+  chunks.contactShadow(truck, fwd);
+  chunks.atmosphere(wind.time, Math.max(0, -Math.cos(time() * Math.PI * 2)) * (1 - wind.storm));
+  const sites = scenery.update(center, wind, level);
+  dust.update(dt, wind, level, renderer.domElement.height);
+  truck.headlights(level);
+  const rpm = engineSpeed(truck.motion, state.rpm, state.gear);
+  const inside = rig.view() === 'driver' && !photo;
+  details(level, inside, state.gear, rpm, renderer.domElement.height);
+  sound.update(truck, rpm, wind, stopped, inside);
+  if (!stopped) {
+    const discovery = journal.update(center, sites);
+    if (discovery) ui.notify(discovery);
+    ui.navigate(sites, Math.atan2(fwd.z, fwd.x));
+    if (wind.time - lastSave >= 12 && !save() && !storageWarned) {
+      storageWarned = true;
+      ui.notify('Storage unavailable · this drive cannot be saved');
+    }
+  }
+  mirrors(inside, now);
   renderer.render(scene, camera);
+  ui.afterRender(renderer.domElement);
 });

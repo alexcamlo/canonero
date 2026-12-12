@@ -4,6 +4,7 @@ import type { Input } from './input';
 import { GEARBOX, shift } from './gearbox';
 import { drag, stepSinkage, traction, wheelSpin } from './sinkage';
 import { createTruckModel } from './truckModel';
+import { createRuts, rutSoftness, type Rut } from './ruts';
 
 // Truck faces +x (Rapier's default vehicle forward axis), y is up, +z is the right side.
 export const TRUCK = {
@@ -41,7 +42,13 @@ export const TRUCK = {
 
 const T = TRUCK;
 
-export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THREE.Vector3, softnessAt: (x: number, z: number) => number, model: THREE.Group) {
+export type Board = { x: number; y: number; z: number; yaw: number; slope: number };
+export type TruckSave = {
+  position: number[]; rotation: number[]; velocity: number[]; angular: number[];
+  sinkage: number[]; dirt: number; gear: number; steer: number; ruts: Rut[]; boards: Board[];
+};
+
+export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THREE.Vector3, softnessAt: (x: number, z: number) => number, model: THREE.Group, saved?: TruckSave) {
   const body = world.createRigidBody(
     RAPIER.RigidBodyDesc.dynamic().setTranslation(start.x, start.y, start.z).setCanSleep(false),
   );
@@ -81,7 +88,9 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
   // Body and physics-driven wheels share the interpolated chassis pose.
   const mesh = new THREE.Group();
   const { body: visualBody, wheels } = createTruckModel(model, T);
-  mesh.add(visualBody, ...wheels);
+  const sprung = new THREE.Group();
+  sprung.add(visualBody);
+  mesh.add(sprung, ...wheels);
   const headlamps = new Set<THREE.MeshStandardMaterial>();
   mesh.traverse((o) => {
     o.castShadow = true;
@@ -94,7 +103,7 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
     const beam = new THREE.SpotLight(0xfff0d8, 0, 0, T.headlightAngle, 0.5, 1);
     beam.position.set(2.3, 0.1, z);
     beam.target.position.set(20, -1.3, z * 2); // dipped onto the sand ahead
-    mesh.add(beam, beam.target);
+    sprung.add(beam, beam.target);
     return beam;
   });
 
@@ -108,7 +117,7 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
       mesh.worldToLocal(mount.getWorldPosition(beam.position));
       beam.position.x += 0.05;
       beam.target.position.copy(beam.position).add(new THREE.Vector3(reach, -1.2, 0));
-      mesh.add(beam, beam.target);
+      sprung.add(beam, beam.target);
       drivingBeams.push(beam);
     }
   }
@@ -118,10 +127,29 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
   const prevRot = new THREE.Quaternion();
   const currPos = new THREE.Vector3();
   const currRot = new THREE.Quaternion();
-  let steer = 0;
-  let gear = 1;
+  let steer = saved?.steer ?? 0;
+  let gear = saved?.gear ?? 1;
   let rpm = 0;
-  const sinkage = [0, 0, 0, 0];
+  const sinkage = saved?.sinkage.slice() ?? [0, 0, 0, 0];
+  const ruts = createRuts(saved?.ruts);
+  const boards = saved?.boards.slice() ?? [];
+  const tyres = wheels.map(() => ({
+    point: new THREE.Vector3(), normal: new THREE.Vector3(0, 1, 0), direction: new THREE.Vector3(),
+    load: 0, spin: 0, softness: 0, speed: 0, slip: 0, extraRotation: 0, supported: false,
+  }));
+  const motion = {
+    speed: 0, throttle: 0, braking: false, reversing: false, steer, dirt: saved?.dirt ?? 0,
+    load: 0, spin: 0, acceleration: 0, sideForce: 0, impact: 0, pitch: 0, roll: 0,
+  };
+  if (saved) {
+    body.setRotation(prevRot.fromArray(saved.rotation).normalize(), true);
+    body.setLinvel(new THREE.Vector3().fromArray(saved.velocity), true);
+    body.setAngvel(new THREE.Vector3().fromArray(saved.angular), true);
+  }
+  const lastVelocity = new THREE.Vector3().copy(body.linvel());
+  const acceleration = new THREE.Vector3();
+  const inverse = new THREE.Quaternion();
+  let pitchRate = 0, rollRate = 0;
   const pressure = T.sandPressure;
   // Scratch objects: update() runs every physics step, so don't allocate there.
   const fwd = new THREE.Vector3();
@@ -137,19 +165,46 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
     return fwd.set(1, 0, 0).applyQuaternion(rot.set(q.x, q.y, q.z, q.w));
   };
 
+  function deploy() {
+    const velocity = body.linvel();
+    if (Math.hypot(velocity.x, velocity.z) > 1.2) return 'Stop to place recovery boards';
+    if (boards.length) {
+      boards.length = 0;
+      return 'Recovery boards stowed';
+    }
+    if (!tyres[2].load || !tyres[3].load) return 'Both rear tyres need ground contact';
+    for (const t of tyres.slice(2)) {
+      const { x, y, z } = t.point;
+      const yaw = Math.atan2(-t.direction.z, t.direction.x);
+      boards.push({ x, y, z, yaw, slope: Math.asin(t.direction.y) });
+    }
+    return 'Boards under rear tyres · ease forward or reverse';
+  }
+
+  function onBoard(x: number, z: number) {
+    return boards.some((b) => {
+      const dx = x - b.x, dz = z - b.z;
+      const c = Math.cos(b.yaw), s = Math.sin(b.yaw);
+      return Math.abs(dx * c - dz * s) < 0.94 && Math.abs(dx * s + dz * c) < 0.32;
+    });
+  }
+
   // Call once per fixed physics step, before world.step().
   function update(input: Input, dt: number) {
     prevPos.copy(body.translation());
     prevRot.copy(body.rotation());
 
-    const speed = vehicle.currentVehicleSpeed();
+    const velocity = body.linvel();
+    const speed = forward().dot(velocity);
+    if (boards.length && Math.hypot(prevPos.x - boards[0].x, prevPos.z - boards[0].z) > 5) boards.length = 0;
     const box = shift(speed, gear);
     gear = box.gear;
     rpm = box.rpm;
     const topSpeed = GEARBOX.topSpeed * THREE.MathUtils.lerp(T.airedTopSpeed, 1, pressure);
     const force = T.engineForce * box.driveForceMultiplier;
     let engine = 0;
-    let brake = input.throttle || input.brake ? 0 : T.idleBrake;
+    const coasting = !input.throttle && !input.brake;
+    let brake = coasting ? (Math.abs(speed) < 0.65 ? T.brakeForce : T.idleBrake) : 0;
     if (input.throttle > 0) {
       if (speed < -0.5) brake = input.throttle * T.brakeForce;
       else engine = input.throttle * force * Math.max(0, 1 - (speed / topSpeed) ** 2);
@@ -165,11 +220,35 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
     steer += steerDelta;
 
     rot.copy(body.rotation());
+    motion.speed = speed;
+    motion.steer = steer;
+    motion.braking = !coasting && brake > T.idleBrake;
+    motion.reversing = engine < 0 || (motion.reversing && speed < -0.5 && !motion.braking);
+    motion.throttle = engine === 0 ? 0 : Math.max(input.brake, input.throttle);
+    acceleration.copy(velocity).sub(lastVelocity).divideScalar(dt).applyQuaternion(inverse.copy(rot).invert());
+    lastVelocity.copy(velocity);
+    const damp = 1 - Math.exp(-7 * dt);
+    motion.acceleration += (THREE.MathUtils.clamp(acceleration.x, -12, 8) - motion.acceleration) * damp;
+    motion.sideForce += (THREE.MathUtils.clamp(acceleration.z, -9, 9) - motion.sideForce) * damp;
+    motion.impact = Math.max(motion.impact * Math.exp(-8 * dt), THREE.MathUtils.clamp((acceleration.y - 12) / 55, 0, 1));
+    // A damped body mount adds a little weight transfer over the physical suspension.
+    pitchRate += ((motion.acceleration * 0.003 - motion.pitch) * 90 - pitchRate * 13) * dt;
+    rollRate += ((-motion.sideForce * 0.004 - motion.roll) * 74 - rollRate * 11) * dt;
+    motion.pitch += pitchRate * dt;
+    motion.roll += rollRate * dt;
+    motion.load = motion.spin = 0;
     for (let i = 0; i < 4; i++) {
       vehicle.setWheelEngineForce(i, engine);
       vehicle.setWheelBrake(i, brake);
       contact.set(wheelMounts[i][0], T.wheelY, wheelMounts[i][1]).applyQuaternion(rot).add(prevPos);
-      vehicle.setWheelFrictionSlip(i, T.frictionSlip * traction(sinkage[i], pressure, softnessAt(contact.x, contact.z)));
+      const t = tyres[i];
+      if (t.load > 0) contact.copy(t.point);
+      t.supported = onBoard(contact.x, contact.z);
+      if (t.supported) sinkage[i] *= Math.exp(-6 * dt);
+      const packed = ruts.sample(contact.x, contact.z);
+      t.softness = t.supported ? 0 : rutSoftness(softnessAt(contact.x, contact.z), packed);
+      const grip = t.supported ? 1.35 : traction(sinkage[i], pressure, t.softness);
+      vehicle.setWheelFrictionSlip(i, T.frictionSlip * grip);
       vehicle.setWheelSideFrictionStiffness(i, T.sideFrictionStiffness * THREE.MathUtils.lerp(T.airedSideGrip, 1, pressure));
       vehicle.setWheelSuspensionRestLength(i, T.suspensionRest - sinkage[i] * T.sinkDepth);
       if (i < 2) vehicle.setWheelSteering(i, steer);
@@ -180,8 +259,10 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
       const p = vehicle.wheelIsInContact(i) && vehicle.wheelContactPoint(i);
       const n = p && vehicle.wheelContactNormal(i);
       const load = Math.min(T.maxSuspensionForce, vehicle.wheelSuspensionForce(i) ?? 0);
+      const t = tyres[i];
+      t.load = t.spin = t.speed = t.slip = 0;
       if (!p || !n || load <= 0) continue;
-      const soft = softnessAt(p.x, p.z);
+      const soft = t.softness;
       normal.copy(n).normalize();
       const angle = vehicle.wheelSteering(i) ?? 0;
       lateral.set(Math.sin(angle), 0, Math.cos(angle)).applyQuaternion(rot);
@@ -190,9 +271,21 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
       const vp = body.velocityAtPoint(p);
       const along = rolling.dot(vp);
       const across = lateral.dot(vp);
+      t.point.copy(p);
+      t.normal.copy(normal);
+      t.direction.copy(rolling);
+      t.speed = along;
+      t.slip = across;
+      t.load = load;
+      t.spin = wheelSpin(engine, vehicle.wheelForwardImpulse(i) ?? 0, dt);
+      t.extraRotation -= t.spin * Math.sign(engine) * 20 * dt;
+      motion.spin += t.spin / 4;
+      motion.load += load / (T.mass * 9.81);
+      const travel = Math.hypot(along, across);
+      if (!t.supported) ruts.press(p.x, p.z, travel * dt, t.spin, dt, vp.x * dt, vp.z * dt);
+      motion.dirt = Math.min(1, motion.dirt + (travel + t.spin * 8) * (0.18 + soft) * dt / 6400);
       sinkage[i] = stepSinkage(sinkage[i], {
-        softness: soft, groundSpeed: Math.hypot(along, across), pressure, load,
-        wheelSpin: wheelSpin(engine, vehicle.wheelForwardImpulse(i) ?? 0, dt),
+        softness: soft, groundSpeed: travel, pressure, load, wheelSpin: t.spin,
       }, dt);
       // Separate rolling and sideways ploughing, both tangent to the actual ground.
       for (const axis of axes) {
@@ -210,6 +303,9 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
     body.setRotation({ x: 0, y: Math.sin(yaw / 2), z: 0, w: Math.cos(yaw / 2) }, true);
     body.setLinvel({ x: 0, y: 0, z: 0 }, true);
     sinkage.fill(0); // fresh ground, fresh start
+    boards.length = 0;
+    lastVelocity.set(0, 0, 0);
+    for (const t of tyres) t.load = 0;
     body.setAngvel({ x: 0, y: 0, z: 0 }, true);
     prevPos.copy(body.translation());
     prevRot.copy(body.rotation());
@@ -231,10 +327,14 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
   function render(alpha: number) {
     mesh.position.lerpVectors(prevPos, currPos.copy(body.translation()), alpha);
     mesh.quaternion.slerpQuaternions(prevRot, currRot.copy(body.rotation()), alpha);
+    sprung.rotation.set(motion.roll, 0, motion.pitch);
+    sprung.position.y = -0.035 * motion.impact;
     wheels.forEach((w, i) => {
       w.position.y = T.wheelY - (vehicle.wheelSuspensionLength(i) ?? T.suspensionRest) - sinkage[i] * T.sinkDepth;
       w.scale.set(0.9 + 0.1 * pressure, 0.9 + 0.1 * pressure, 1); // flatter tyre, smaller radius
-      w.rotation.set(0, vehicle.wheelSteering(i) ?? 0, vehicle.wheelRotation(i) ?? 0, 'YXZ');
+      // Rapier reports positive travel along +X. The bottom of a wheel turning
+      // about +Z must move toward −X to cancel that travel at the contact patch.
+      w.rotation.set(0, vehicle.wheelSteering(i) ?? 0, tyres[i].extraRotation - (vehicle.wheelRotation(i) ?? 0), 'YXZ');
     });
   }
 
@@ -245,5 +345,16 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
     for (const lamp of headlamps) lamp.emissive.setRGB(level, level, level * 0.85);
   }
 
-  return { body, vehicle, mesh, update, render, flip, reset, headlights, state: () => ({ gear, rpm, sinkage: [...sinkage] }) };
+  function snapshot(): TruckSave {
+    const vec = (v: RAPIER.Vector) => [v.x, v.y, v.z];
+    const q = body.rotation();
+    return {
+      position: vec(body.translation()), rotation: [q.x, q.y, q.z, q.w],
+      velocity: vec(body.linvel()), angular: vec(body.angvel()),
+      sinkage: [...sinkage], dirt: motion.dirt, gear, steer, ruts: ruts.snapshot(), boards: boards.slice(),
+    };
+  }
+
+  return { body, vehicle, mesh, visualBody, sprung, wheels, motion, tyres, boards, deploy, snapshot,
+    update, render, flip, reset, headlights, state: () => ({ gear, rpm, sinkage: [...sinkage] }) };
 }

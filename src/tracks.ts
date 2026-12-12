@@ -2,12 +2,16 @@ import * as THREE from 'three';
 import type { createGroundColor, createHeight, createSoftness } from './terrain';
 import type { createTruck } from './truck';
 
+// Wheel, time, world contact, lateral angle, sinkage. A negative angle offset
+// flags a fresh strip after a jump so it never joins a previous touchdown.
+export type TrackSample = [number, number, number, number, number, number, number];
+
 const TRACKS = {
   segmentsPerWheel: 1024,
   spacing: 0.3, // m
   width: 0.46, // m, footprint plus displaced shoulders
   lift: 0.015, // m above the contact plane
-  fade: 15, // seconds
+  fade: 240, // seconds before wind softens the shoulders
 };
 
 export function createTracks(
@@ -36,8 +40,9 @@ export function createTracks(
   const attributes = [position, normal, color, born, groove, across, depth];
   const uTime = { value: 0 };
 
-  const material = new THREE.MeshLambertMaterial({
+  const material = new THREE.MeshStandardMaterial({
     vertexColors: true,
+    roughness: 0.95,
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
@@ -73,8 +78,10 @@ export function createTracks(
       float x = abs(vGroove.x + irregular);
       float edge = 1.0 - smoothstep(0.86, 1.0, x);
       diffuseColor.a *= age * edge * smoothstep(0.0, 0.3, vDepth);
+      float tread = smoothstep(0.15, 0.45, sin(46.0 * vGroove.y + 3.8 * x));
+      diffuseColor.rgb *= 1.0 - (0.11 + 0.14 * tread) * (1.0 - smoothstep(0.36, 0.72, x)) * (1.0 - smoothstep(0.015, 0.08, fwidth(vGroove.y)));
     `);
-    // shortcut: relief is shading only; deform terrain if ruts must affect driving or silhouettes.
+    // Render the shoulders here. The tyre-width compaction grid lives in ruts.ts.
     shader.fragmentShader = shader.fragmentShader.replace('#include <normal_fragment_begin>', `
       #include <normal_fragment_begin>
       float wall = smoothstep(0.28, 0.52, x) * (1.0 - smoothstep(0.52, 0.72, x));
@@ -112,6 +119,69 @@ export function createTracks(
     depth.setX(vertex, p.depth);
   }
 
+  const history = new Array<TrackSample>(2048);
+  let cursor = 0;
+  function stamp(i: number, time: number, sink: number, surface?: { x: number; y: number; z: number } | null) {
+    const previous = last[i];
+    const distance = point.distanceTo(previous.point);
+    if (distance > 6) touching[i] = false; // flip or reset
+    if (touching[i] && distance < TRACKS.spacing) return;
+    const soft = softness(point.x, point.z);
+    current.point.copy(point);
+    current.normal.set(height(point.x - 2, point.z) - height(point.x + 2, point.z), 4, height(point.x, point.z - 2) - height(point.x, point.z + 2)).normalize();
+    const contactNormal = surface ?? current.normal;
+    current.side.copy(side);
+    current.side.y = -(contactNormal.x * side.x + contactNormal.z * side.z) / Math.max(0.4, contactNormal.y);
+    groundColor(point.x, point.z, soft, rgb);
+    current.color.setRGB(rgb[0], rgb[1], rgb[2], THREE.SRGBColorSpace);
+    current.depth = 0.08 + soft * (0.55 + 0.65 * sink) * (0.9 + 0.1 * Math.sin(point.x * 2.3 + Math.sin(point.z * 1.7)));
+    current.width = TRACKS.width / 2 * (1 + 0.025 * Math.sin(point.x * 3.7 + point.z * 2.3) + 0.015 * Math.sin(point.x * 8.1 - point.z));
+    current.along = touching[i] ? previous.along + distance : 0;
+
+    if (touching[i]) {
+      const slot = (i * TRACKS.segmentsPerWheel + next[i]) * 6;
+      write(slot, previous, -1, time);
+      write(slot + 1, previous, 1, time);
+      write(slot + 2, current, -1, time);
+      write(slot + 3, previous, 1, time);
+      write(slot + 4, current, 1, time);
+      write(slot + 5, current, -1, time);
+      for (const a of attributes) {
+        a.addUpdateRange(slot * a.itemSize, 6 * a.itemSize);
+        a.needsUpdate = true;
+      }
+      next[i] = (next[i] + 1) % TRACKS.segmentsPerWheel;
+    }
+    previous.point.copy(current.point);
+    previous.side.copy(current.side);
+    previous.normal.copy(current.normal);
+    previous.color.copy(current.color);
+    previous.depth = current.depth;
+    previous.width = current.width;
+    previous.along = current.along;
+    const angle = Math.atan2(side.z, side.x) - (touching[i] ? 0 : 10);
+    history[cursor] = [i, time, point.x, point.y, point.z, angle, sink];
+    cursor = (cursor + 1) % history.length;
+    touching[i] = true;
+  }
+
+  function restore(samples: TrackSample[]) {
+    for (const [i, time, x, y, z, angle, sink] of samples) {
+      point.set(x, y, z);
+      const start = angle < -5;
+      if (start) touching[i] = false;
+      const a = angle + (start ? 10 : 0);
+      side.set(Math.cos(a), 0, Math.sin(a));
+      stamp(i, time, sink);
+    }
+  }
+
+  function snapshot() {
+    return history.slice(cursor).concat(history.slice(0, cursor))
+      .filter((p) => p && uTime.value - p[1] < TRACKS.fade)
+      .map((p) => p.map((v) => Math.round(v * 1000) / 1000) as TrackSample);
+  }
+
   function update(time: number, sinkage: readonly number[]) {
     uTime.value = time;
     rotation.copy(truck.body.rotation());
@@ -124,45 +194,9 @@ export function createTracks(
         continue;
       }
       point.copy(contact);
-      const previous = last[i];
-      const distance = point.distanceTo(previous.point);
-      if (touching[i] && distance < TRACKS.spacing) continue;
-      const soft = softness(point.x, point.z);
-      current.point.copy(point);
-      current.normal.set(height(point.x - 2, point.z) - height(point.x + 2, point.z), 4, height(point.x, point.z - 2) - height(point.x, point.z + 2)).normalize();
-      const contactNormal = truck.vehicle.wheelContactNormal(i)!;
-      current.side.copy(side);
-      current.side.y = -(contactNormal.x * side.x + contactNormal.z * side.z) / contactNormal.y;
-      groundColor(point.x, point.z, soft, rgb);
-      current.color.setRGB(rgb[0], rgb[1], rgb[2], THREE.SRGBColorSpace);
-      current.depth = 0.08 + soft * (0.55 + 0.65 * sinkage[i]) * (0.9 + 0.1 * Math.sin(point.x * 2.3 + Math.sin(point.z * 1.7)));
-      current.width = TRACKS.width / 2 * (1 + 0.025 * Math.sin(point.x * 3.7 + point.z * 2.3) + 0.015 * Math.sin(point.x * 8.1 - point.z));
-      current.along = touching[i] ? previous.along + distance : 0;
-
-      if (touching[i]) {
-        const slot = (i * TRACKS.segmentsPerWheel + next[i]) * 6;
-        write(slot, previous, -1, time);
-        write(slot + 1, previous, 1, time);
-        write(slot + 2, current, -1, time);
-        write(slot + 3, previous, 1, time);
-        write(slot + 4, current, 1, time);
-        write(slot + 5, current, -1, time);
-        for (const a of attributes) {
-          a.addUpdateRange(slot * a.itemSize, 6 * a.itemSize);
-          a.needsUpdate = true;
-        }
-        next[i] = (next[i] + 1) % TRACKS.segmentsPerWheel;
-      }
-      previous.point.copy(current.point);
-      previous.side.copy(current.side);
-      previous.normal.copy(current.normal);
-      previous.color.copy(current.color);
-      previous.depth = current.depth;
-      previous.width = current.width;
-      previous.along = current.along;
-      touching[i] = true;
+      stamp(i, time, sinkage[i], truck.vehicle.wheelContactNormal(i));
     }
   }
 
-  return { update };
+  return { update, restore, snapshot };
 }

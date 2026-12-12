@@ -36,7 +36,7 @@ export function stepSinkage(s: number, w: Wheel, dt: number) {
   const pressure = (w.load / S.referenceLoad) * (S.airedSink + (1 - S.airedSink) * w.pressure);
   // Pressure–sinkage approximation; coefficients are game calibration, not measured soil data.
   const rest = Math.min(cap, (0.04 + 0.32 * w.softness) * pressure ** (1 / 1.1));
-  // shortcut: travel replaces local sand without persistent ruts; add terrain memory for repeated-track recovery.
+  // The caller supplies the local softness after compaction and wheelspin.
   const supportRate = (s < rest ? S.settle : 0) + Math.abs(w.groundSpeed) / S.contactLength;
   const digRate = S.spin * w.wheelSpin * (0.2 + 0.8 * w.softness) * Math.min(pressure, 2);
   const rate = supportRate + digRate;

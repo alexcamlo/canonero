@@ -1,56 +1,104 @@
 import * as THREE from 'three';
+import type { createTruck } from './truck';
 
-const DISTANCE = 9;
-const HEIGHT = 3.5;
-const FOLLOW = 4; // 1/s, position damping
-const LOOK = 10; // 1/s, aim damping
+export type View = 'chase' | 'hood' | 'driver';
+export const VIEWS: View[] = ['chase', 'hood', 'driver'];
+export const VIEW_LABELS = { chase: 'Chase', hood: 'Bonnet', driver: 'Driver' };
+const { clamp, damp } = THREE.MathUtils;
 
-const HOOD = {
-  eye: new THREE.Vector3(0.95, 0.85, 0), // truck-local: just ahead of the windscreen base, above the bonnet
-  pitch: 0.1, // rad, looking slightly down so the bonnet stays in view
-  fov: 72,
-  near: 0.05, // the bonnet is ~0.35 m below the eye
-  turn: 14, // 1/s, rotation damping: bumps tilt the view instead of jolting it
-};
+export function createCameraRig(camera: THREE.PerspectiveCamera, truck: ReturnType<typeof createTruck>,
+  ground: (x: number, z: number) => number, initial: View = 'chase') {
+  const { motion, mesh, sprung } = truck;
+  const heading = new THREE.Vector3(1, 0, 0);
+  const desired = new THREE.Vector3();
+  const aim = new THREE.Vector3();
+  const point = new THREE.Vector3();
+  const rotation = new THREE.Quaternion();
+  const orientation = new THREE.Quaternion();
+  const euler = new THREE.Euler();
+  const orbit = { azimuth: 0, elevation: 0.19, zoom: 1 };
+  let view = initial;
+  let previous = '';
+  let bounce = 0;
+  let lastFov = 0;
 
-const heading = new THREE.Vector3(1, 0, 0);
-const desired = new THREE.Vector3();
-const aim = new THREE.Vector3();
-const lookAt = new THREE.Vector3();
+  function lens(fov: number, near: number) {
+    if (lastFov === fov && camera.near === near) return;
+    camera.fov = lastFov = fov;
+    camera.near = near;
+    camera.updateProjectionMatrix();
+  }
 
-// Follow the interpolated truck mesh with frame-rate independent damping.
-export function updateChaseCamera(
-  camera: THREE.Camera,
-  target: THREE.Object3D,
-  dt: number,
-  ground: (x: number, z: number) => number,
-) {
-  const fwd = desired.set(1, 0, 0).applyQuaternion(target.quaternion).setY(0);
-  if (fwd.lengthSq() > 0.01) heading.lerp(fwd.normalize(), 1 - Math.exp(-FOLLOW * dt)).normalize(); // yaw only: roll/pitch don't swing the camera
+  // Pull the line of sight above dune crests as well as the camera itself.
+  function clearGround(pos: THREE.Vector3, center: THREE.Vector3) {
+    for (let i = 1; i <= 8; i++) {
+      const t = i / 8;
+      point.lerpVectors(center, pos, t);
+      const floor = ground(point.x, point.z) + 0.23 + t * 0.33;
+      if (point.y < floor) pos.y += (floor - point.y) / t;
+    }
+  }
 
-  desired.copy(target.position).addScaledVector(heading, -DISTANCE).setY(target.position.y + HEIGHT);
-  camera.position.lerp(desired, 1 - Math.exp(-FOLLOW * dt));
-  camera.position.y = Math.max(camera.position.y, ground(camera.position.x, camera.position.z) + 1); // stay out of dunes behind us
-  aim.copy(target.position).setY(target.position.y + 1.2);
-  lookAt.lerp(aim, 1 - Math.exp(-LOOK * dt));
-  camera.lookAt(lookAt);
-}
+  // Keep the framing and the player's zoom when a phone rotates.
+  const fit = () => clamp(7.78 / camera.aspect, 7.5, 34);
+  function orbitBy(dx: number, dy: number, zoom = 0) {
+    orbit.azimuth += dx;
+    orbit.elevation = clamp(orbit.elevation + dy, -0.21, 1.48);
+    orbit.zoom = clamp(orbit.zoom * Math.exp(zoom), 3.35 / fit(), 38 / fit());
+  }
+  function framePhoto() {
+    heading.set(1, 0, 0).applyQuaternion(mesh.quaternion);
+    orbit.azimuth = Math.atan2(heading.z, heading.x) + 0.87;
+    orbit.zoom = 1;
+    orbit.elevation = 0.18;
+  }
+  function update(dt: number, photo: boolean) {
+    const current = photo ? 'photo' : view;
+    const cut = previous !== current;
+    previous = current;
+    const smooth = (rate: number) => cut ? 1 : 1 - Math.exp(-rate * dt);
+    if (photo) {
+      lens(43, 0.052);
+      aim.copy(mesh.position).y += 0.12;
+      const distance = clamp(fit() * orbit.zoom, 3.35, 38);
+      const r = Math.cos(orbit.elevation) * distance;
+      camera.position.set(Math.cos(orbit.azimuth) * r, Math.sin(orbit.elevation) * distance, Math.sin(orbit.azimuth) * r).add(aim);
+      clearGround(camera.position, aim);
+      camera.lookAt(aim);
+      return;
+    }
+    bounce = damp(bounce, motion.impact, 12, dt);
+    if (view === 'chase') {
+      lens(57, 0.1);
+      const fwd = point.set(1, 0, 0).applyQuaternion(mesh.quaternion).setY(0);
+      if (fwd.lengthSq() > 0.01) heading.lerp(fwd.normalize(), smooth(4.5)).normalize();
+      const speed = Math.min(1, Math.abs(motion.speed) / 22);
+      const distance = 8.25 + 1.06 * speed + clamp(motion.acceleration * 0.069, -0.38, 0.51);
+      desired.copy(mesh.position).addScaledVector(heading, -distance + motion.speed * 0.156);
+      desired.y += 2.67 + 0.59 * speed - bounce * 0.14;
+      camera.position.lerp(desired, smooth(6.7));
+      desired.copy(mesh.position).addScaledVector(heading, 1.18 + speed * 1.54);
+      desired.y += 0.98;
+      aim.lerp(desired, smooth(10));
+      clearGround(camera.position, aim);
+      camera.lookAt(aim);
+      return;
+    }
+    const inside = view === 'driver';
+    lens(inside ? 78 : 72, 0.034);
+    // Reference the sprung shell so the view, dashboard and steering column
+    // all move together even on a steep cross-slope.
+    if (inside) point.set(-0.138, 1.643 - bounce * 0.019, -0.357);
+    else point.set(0.95, 1.73 - bounce * 0.028, 0);
+    camera.position.copy(truck.visualBody.localToWorld(point));
+    sprung.getWorldQuaternion(orientation);
+    rotation.setFromEuler(euler.set(inside ? -0.108 : -0.1, -Math.PI / 2, 0, 'YXZ'));
+    camera.quaternion.slerp(orientation.multiply(rotation), smooth(inside ? 27 : 14));
+  }
 
-// Camera -z is truck +x, tilted down by the pitch.
-const look = new THREE.Quaternion().setFromEuler(new THREE.Euler(-HOOD.pitch, -Math.PI / 2, 0, 'YXZ'));
-const goal = new THREE.Quaternion();
-const chase = { fov: 60, near: 0.1 };
-
-// Swap lens settings with the view; the chase values are whatever the camera was created with.
-export function setHoodView(camera: THREE.PerspectiveCamera, on: boolean) {
-  if (on) Object.assign(chase, { fov: camera.fov, near: camera.near });
-  camera.fov = on ? HOOD.fov : chase.fov;
-  camera.near = on ? HOOD.near : chase.near;
-  camera.updateProjectionMatrix();
-}
-
-// Sit above the bonnet on the interpolated truck pose; rigid position, smoothed rotation (roll and pitch included).
-export function updateHoodCamera(camera: THREE.Camera, target: THREE.Object3D, dt: number) {
-  camera.position.copy(HOOD.eye).applyQuaternion(target.quaternion).add(target.position);
-  camera.quaternion.slerp(goal.copy(target.quaternion).multiply(look), 1 - Math.exp(-HOOD.turn * dt));
+  return {
+    update, framePhoto, orbitBy,
+    view: () => view,
+    cycle() { view = VIEWS[(VIEWS.indexOf(view) + 1) % VIEWS.length]; return VIEW_LABELS[view]; },
+  };
 }

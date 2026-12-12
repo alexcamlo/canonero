@@ -204,7 +204,7 @@ test('imported truck drives, steers and lights the road with its fixed sand tyre
     expect(Math.abs(front.rotation.z)).toBeGreaterThan(0.1);
     expect(front.scale.y).toBeCloseTo(0.9 + 0.1 * TRUCK.sandPressure);
     truck.headlights(1);
-    const spots = truck.mesh.children.filter((child) => child instanceof THREE.SpotLight);
+    const spots = truck.sprung.children.filter((child) => child instanceof THREE.SpotLight);
     const lamps = spots.filter((child) => !child.name.startsWith('driving_'));
     const driving = spots.filter((child) => child.name.startsWith('driving_'));
     expect(driving).toHaveLength(4);
@@ -369,4 +369,71 @@ test('excess throttle digs into soft sand and steering scrubs momentum', async (
   const gentle = trial(0.5, 0);
   expect(trial(1, 0).peakSinkage).toBeGreaterThan(gentle.peakSinkage + 0.01);
   expect(trial(0.5, 1).speed).toBeLessThan(gentle.speed * 0.9);
+});
+
+test('tyre tread rolls with the truck going forward and in reverse', async () => {
+  await RAPIER.init();
+  const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+  try {
+    world.createCollider(RAPIER.ColliderDesc.cuboid(100, 0.1, 100).setTranslation(0, -0.1, 0));
+    const truck = createTruck(world, new THREE.Scene(), new THREE.Vector3(0, 1, 0), () => 0, await readModel());
+    const drive = (pedal: number, frames: number) => {
+      for (let i = 0; i < frames; i++) {
+        truck.update({ throttle: Math.max(0, pedal), brake: Math.max(0, -pedal), steer: 0 }, 1 / 60);
+        world.step();
+      }
+      truck.render(1);
+    };
+    drive(0, 120);
+    for (const direction of [1, -1]) {
+      drive(direction * 0.7, 150);
+      const start = truck.body.translation().x;
+      const angles = truck.wheels.map((wheel) => wheel.rotation.z);
+      drive(direction * 0.7, 12);
+      const distance = truck.body.translation().x - start;
+      expect(distance * direction).toBeGreaterThan(0.1);
+      truck.wheels.forEach((wheel, i) => {
+        const rolled = (angles[i] - wheel.rotation.z) * TRUCK.wheelRadius;
+        expect(rolled / distance).toBeCloseTo(1, 1);
+      });
+    }
+  } finally { world.free(); }
+});
+
+test('boards physically support the rear axle, release a bogged 4×4 and stay behind until collected', async () => {
+  await RAPIER.init();
+  const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+  try {
+    world.createCollider(RAPIER.ColliderDesc.cuboid(100, 0.1, 100).setTranslation(0, -0.1, 0));
+    const truck = createTruck(world, new THREE.Scene(), new THREE.Vector3(0, 0.84, 0), () => 1, await readModel(), {
+      position: [0, 0.84, 0], rotation: [0, 0, 0, 1], velocity: [0, 0, 0], angular: [0, 0, 0],
+      gear: 1, steer: 0, dirt: 0.32, sinkage: [0.65, 0.65, 0.65, 0.65], boards: [], ruts: [],
+    });
+    function drive(frames: number, throttle: number, brake = 0) {
+      for (let i = 0; i < frames; i++) {
+        truck.update({ throttle, brake, steer: 0 }, 1 / 60);
+        world.step();
+      }
+    }
+    drive(150, 0);
+    expect(truck.deploy()).toMatch(/under rear/);
+    const origin = truck.body.translation().x;
+    expect(truck.boards).toHaveLength(2);
+    const board = truck.boards[0].x;
+    drive(22, 0.55);
+    expect(truck.tyres.map((t) => t.supported)).toEqual([false, false, true, true]);
+    expect(truck.state().sinkage[2]).toBeLessThan(0.13);
+    expect(truck.boards[0].x).toBe(board);
+    expect(truck.snapshot().dirt).toBeGreaterThanOrEqual(0.32);
+    drive(270, 0.88);
+    expect(truck.body.translation().x).toBeGreaterThan(origin + 5);
+    expect(truck.boards).toHaveLength(0);
+    expect(truck.deploy()).toMatch(/Stop/);
+    expect(truck.motion.reversing).toBe(false);
+    drive(1, 0, 1);
+    expect(truck.motion.braking).toBe(true);
+    drive(180, 0, 0.7);
+    expect(truck.motion.reversing).toBe(true);
+    expect(truck.motion.braking).toBe(false);
+  } finally { world.free(); }
 });
