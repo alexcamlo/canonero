@@ -2,7 +2,7 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { createCameraRig } from './camera';
-import { createChunks } from './chunks';
+import { createChunks, groundAt } from './chunks';
 import { detailTruck } from './details';
 import { createDust } from './dust';
 import { createExpedition } from './expedition';
@@ -11,6 +11,7 @@ import { createHud } from './hud';
 import { readInput, releaseInput } from './input';
 import { createRadio } from './radio';
 import { createScene } from './scene';
+import { createSand, loadSand } from './sand';
 import { createLandscape, LAND } from './landscape';
 import { createScenery } from './scenery';
 import { createMirrors } from './mirrors';
@@ -24,7 +25,9 @@ import { createTruck } from './truck';
 const STEP = 1 / 60;
 
 await RAPIER.init();
-const { scene: model } = await new GLTFLoader().loadAsync(new URL('models/prado-j90.glb', document.baseURI).href).catch((error) => {
+const [{ scene: model }, scans] = await Promise.all([
+  new GLTFLoader().loadAsync(new URL('models/prado-j90.glb', document.baseURI).href), loadSand(),
+]).catch((error) => {
   document.body.textContent = 'Could not load the truck model. Reload to try again.';
   throw error;
 });
@@ -32,13 +35,13 @@ const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
 world.timestep = STEP;
 
 const seed = seedFromUrl(latestSeed());
-const saved = loadJourney(seed);
-const { renderer, scene, camera, update, time } = createScene(saved?.clock);
 const landscape = createLandscape(seed);
-const { height, softness, groundColor } = landscape;
-const spawn = findFlatSpot(height, softness, 0, 0, 150, 10);
+const saved = loadJourney(seed, (x, z) => groundAt(landscape.duneOffset, x, z));
+const { renderer, scene, camera, update, time, sunDirection } = createScene(saved?.clock);
+const { height, softness, spawn } = landscape;
+const sand = createSand(scans, height);
 const start = saved ? new THREE.Vector3().fromArray(saved.truck.position) : new THREE.Vector3(spawn.x, height(spawn.x, spawn.z) + 1.5, spawn.z);
-const chunks = createChunks(world, scene, height, groundColor, landscape);
+const chunks = createChunks(world, scene, landscape, sand.uniforms);
 chunks.update(start, Infinity);
 
 const truck = createTruck(world, scene, start, softness, model, saved?.truck);
@@ -57,8 +60,8 @@ const mirrors = createMirrors(truck, scene, renderer);
 const rig = createCameraRig(camera, truck, height, saved?.view);
 const weather = createWeather(seed, saved?.elapsed);
 const scenery = createScenery(seed, world, scene, landscape, spawn);
-const dust = createDust(scene, truck, landscape);
-const tracks = createTracks(scene, truck, height, softness, groundColor);
+const dust = createDust(scene, truck, landscape, sunDirection, sand.uniforms);
+const tracks = createTracks(scene, truck, landscape, sand.uniforms);
 if (saved) tracks.restore(saved.tracks);
 const journal = createJournal(saved?.journal);
 const hud = createHud();
@@ -82,7 +85,7 @@ let lastSave = weather.wind.time;
 function save() {
   lastSave = weather.wind.time;
   return saveJourney({
-    version: 1, seed, clock: time(), elapsed: lastSave, view: rig.view(),
+    version: 2, seed, clock: time(), elapsed: lastSave, view: rig.view(),
     truck: truck.snapshot(), journal: journal.data, tracks: tracks.snapshot(),
   });
 }
@@ -134,7 +137,7 @@ renderer.setAnimationLoop((now) => {
   }
   rig.update(dt, photo);
   const level = update(dt, center, wind.storm);
-  chunks.contactShadow(truck, fwd);
+  sand.update(truck, fwd, sunDirection, wind.storm);
   chunks.atmosphere(wind.time, Math.max(0, -Math.cos(time() * Math.PI * 2)) * (1 - wind.storm));
   const sites = scenery.update(center, wind, level);
   dust.update(dt, wind, level, renderer.domElement.height);

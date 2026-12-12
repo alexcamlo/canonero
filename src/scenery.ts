@@ -1,6 +1,7 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import { createNoise2D } from 'simplex-noise';
+import { groundAt } from './chunks';
 import { acacia, camel, camp, palm, reeds, wreck } from './landmarkModels';
 import { SPRING_RADIUS, type Landscape, type Position } from './landscape';
 import { createSurvey, distance, type Site } from './sites';
@@ -206,11 +207,20 @@ function addSite(world: RAPIER.World, scene: THREE.Scene, land: Landscape, seed:
 function rockField(seed: string, world: RAPIER.World, scene: THREE.Scene, land: Landscape) {
   const shape = new THREE.DodecahedronGeometry(1, 0);
   const material = new THREE.MeshStandardMaterial({ roughness: 0.95, flatShading: true });
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', `
+      #include <begin_vertex>
+      // Only the shallow gravel chips are under 5 cm in vertical radius.
+      if (length(instanceMatrix[1].xyz) < 0.05) {
+        transformed *= 1. - smoothstep(22., 58., distance(cameraPosition, instanceMatrix[3].xyz));
+      }`);
+  };
   const rocks = new THREE.InstancedMesh(shape, material, 4800);
   rocks.receiveShadow = rocks.castShadow = true;
   rocks.count = 0;
   scene.add(rocks);
-  const cells = new Map<string, { stones: { matrix: THREE.Matrix4; color: THREE.Color }[]; colliders: RAPIER.Collider[] }>();
+  type Stone = { matrix: THREE.Matrix4; color: THREE.Color; gravel?: boolean };
+  const cells = new Map<string, { stones: Stone[]; colliders: RAPIER.Collider[] }>();
   const dummy = new THREE.Object3D();
   const size = 58;
   let lastX = Infinity, lastZ = Infinity;
@@ -225,7 +235,7 @@ function rockField(seed: string, world: RAPIER.World, scene: THREE.Scene, land: 
       active.add(id);
       if (cells.has(id)) continue;
       const rng = prng(seed + '/stone/' + id);
-      const chunk = { stones: [] as { matrix: THREE.Matrix4; color: THREE.Color }[], colliders: [] as RAPIER.Collider[] };
+      const chunk = { stones: [] as Stone[], colliders: [] as RAPIER.Collider[] };
       cells.set(id, chunk);
       for (let k = 0; k < 52; k++) {
         const x = size * (i + rng() - 0.5), z = size * (j + rng() - 0.5);
@@ -241,6 +251,23 @@ function rockField(seed: string, world: RAPIER.World, scene: THREE.Scene, land: 
         chunk.stones.push({ matrix: dummy.matrix.clone(), color: new THREE.Color(kind === 1 ? 0xad6940 : 0x88664d).multiplyScalar(0.52 + rng() * 0.92) });
         if (r > 0.48) chunk.colliders.push(world.createCollider(RAPIER.ColliderDesc.ball(r * 0.89).setTranslation(x, y - 0.34 * r, z)));
       }
+      // Wind exposes small pockets of gravel on packed sand. Use spare
+      // instances and a separate seed so the driveable obstacles stay put.
+      const gravel = prng(seed + '/gravel/' + id);
+      const x0 = size * (i + gravel() - 0.5), z0 = size * (j + gravel() - 0.5);
+      if (land.sandCover(x0, z0) < 0.98 || land.softness(x0, z0) > 0.09) continue;
+      const count = Math.min(52 - chunk.stones.length, 9 + Math.floor(16 * gravel()));
+      for (let k = 0; k < count; k++) {
+        const x = x0 + (gravel() - 0.5) * 9 * gravel(), z = z0 + (gravel() - 0.5) * 4.5;
+        if (land.sandCover(x, z) < 0.98 || land.softness(x, z) > 0.15) continue;
+        const r = 0.022 + 0.081 * gravel() ** 2;
+        dummy.position.set(x, groundAt(land.height, x, z) - r * 0.12, z);
+        dummy.scale.set(r * 1.21, r * 0.46, r * 0.9);
+        dummy.rotation.set(0.35 * gravel(), gravel() * 6.28, 0.24 * gravel());
+        dummy.updateMatrix();
+        const color = new THREE.Color(0xb68b60).multiplyScalar(0.37 + 0.85 * gravel());
+        chunk.stones.push({ matrix: dummy.matrix.clone(), color, gravel: true });
+      }
     }
     rocks.count = 0;
     for (const [id, chunk] of cells) {
@@ -250,6 +277,9 @@ function rockField(seed: string, world: RAPIER.World, scene: THREE.Scene, land: 
         continue;
       }
       for (const s of chunk.stones) {
+        // Skip distant chips, leaving room for the camera to cross the current cell.
+        const m = s.matrix.elements;
+        if (s.gravel && (m[12] - a * size) ** 2 + (m[14] - b * size) ** 2 > (2 * size) ** 2) continue;
         rocks.setMatrixAt(rocks.count, s.matrix);
         rocks.setColorAt(rocks.count++, s.color);
       }

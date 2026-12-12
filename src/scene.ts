@@ -91,9 +91,12 @@ export function createScene(savedTime?: number) {
     texColor += stars * mix(vec3(0.018, 0.034, 0.071), vec3(0.002, 0.004, 0.016), smoothstep(0.0, 0.86, direction.y));
     float star = step(0.9985, fract(sin(dot(floor(direction * 300.0), vec3(12.9898, 78.233, 45.164))) * 43758.5453));
     texColor += stars * (star * smoothstep(0.0, 0.2, direction.y) * 0.8 + smoothstep(0.99996, 0.99998, dot(direction, moonDir)) * vec3(0.8, 0.85, 0.95));
-    texColor = mix(texColor, haze, 1.0 - smoothstep(-0.02, 0.15, direction.y));
-    texColor = mix(texColor, haze, storm * (0.97 - 0.38 * max(0.0, direction.y)));
-    ${tail}`);
+    ${tail}`).replace('#include <tonemapping_fragment>', `
+    #include <tonemapping_fragment>
+    // Terrain fog is applied after tone mapping. Keep the same colour on
+    // both sides of the horizon even when the sun and exposure change.
+    float visibility = smoothstep(0.0, 0.15, direction.y) * (1.0 - storm * (0.97 - 0.38 * max(0.0, direction.y)));
+    gl_FragColor.rgb = mix(haze, gl_FragColor.rgb, visibility);`);
   scene.add(sky);
 
   // The sky (and a sand floor lit by the sun) baked into an environment map: diffuse sky light and reflections.
@@ -158,5 +161,5 @@ export function createScene(savedTime?: number) {
 
   update(0, new THREE.Vector3());
 
-  return { renderer, scene, camera, update, time: () => t };
+  return { renderer, scene, camera, update, time: () => t, sunDirection: uniforms.sunPosition.value as THREE.Vector3 };
 }

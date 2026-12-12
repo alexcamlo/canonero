@@ -1,12 +1,15 @@
 import * as THREE from 'three';
+import { groundAt } from './chunks';
+import { exposureGLSL, type SandMaps } from './sand';
 import type { createTruck } from './truck';
 import type { Landscape } from './landscape';
 import type { Wind } from './weather';
 
 const COUNT = 920;
-const CLOUD = 0, SPRAY = 1, DRIFT = 2, SPLASH = 3;
+const CLOUD = 0, SPRAY = 1, DRIFT = 2, SPLASH = 3, SLIDE = 4;
 
-export function createDust(scene: THREE.Scene, truck: ReturnType<typeof createTruck>, land: Landscape) {
+export function createDust(scene: THREE.Scene, truck: ReturnType<typeof createTruck>, land: Landscape,
+  sunDirection: THREE.Vector3, sand: SandMaps) {
   const geo = new THREE.BufferGeometry();
   const positions = new THREE.BufferAttribute(new Float32Array(COUNT * 3), 3).setUsage(THREE.DynamicDrawUsage);
   const sizes = new THREE.BufferAttribute(new Float32Array(COUNT * 3), 3).setUsage(THREE.DynamicDrawUsage);
@@ -14,27 +17,36 @@ export function createDust(scene: THREE.Scene, truck: ReturnType<typeof createTr
   geo.setAttribute('style', sizes);
   const uniforms = {
     pixels: { value: 1 }, color: { value: new THREE.Color() }, density: { value: 0 },
+    sun: { value: sunDirection }, terrainLight: sand.terrainLight, lightGrid: sand.lightGrid, daylight: sand.daylight,
   };
   const shader = new THREE.ShaderMaterial({
     uniforms, transparent: true, depthWrite: false,
     vertexShader: `
       attribute vec3 style;
       uniform float pixels, density;
-      varying vec2 mote;
+      uniform vec3 sun;
+      varying vec3 mote;
+      ${exposureGLSL}
       void main() {
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
         gl_Position = projectionMatrix * mv;
         float d = max(-mv.z, 0.1);
         gl_PointSize = clamp(style.x * pixels * projectionMatrix[1][1] / d, 1.0, 190.0);
-        mote = vec2(style.y * exp(-density * density * d * d) * smoothstep(0.5, 2.4, d), style.z);
+        float facing = max(0., dot(normalize(position - cameraPosition), sun));
+        float shadow = sandExposure(position.xz).x;
+        float glow = (pow(facing, 5.) * (1. - shadow) - 0.53 * shadow) * daylight.x;
+        mote = vec3(style.y * exp(-density * density * d * d) * smoothstep(0.5, 2.4, d), style.z, glow);
       }`,
     fragmentShader: `
       uniform vec3 color;
-      varying vec2 mote;
+      varying vec3 mote;
       void main() {
         vec2 p = gl_PointCoord * 2.0 - 1.0;
         float a = max(0.0, 1.0 - dot(p, p));
-        vec3 tint = mote.y > 1.5 ? vec3(1.05, 2.15, 2.47) * color.r : color;
+        // Backlit fines catch the sun. Larger grains stay close to the bed colour.
+        vec3 tint = color * (1. + mote.z * vec3(1.58, 1.26, .92));
+        if (mote.y > 1.5) tint = vec3(1.05, 2.15, 2.47) * color.r;
+        else if (mote.y > .5) tint *= vec3(.67, .56, .43);
         gl_FragColor = vec4(tint, mote.x * a * mix(a, 1.0, min(1.0, mote.y)));
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -62,6 +74,8 @@ export function createDust(scene: THREE.Scene, truck: ReturnType<typeof createTr
   }
 
   const rates = [0, 0, 0, 0];
+  const slough = [0, 0, 0, 0];
+  const normal = new THREE.Vector3();
   const ridges: THREE.Vector3[] = [];
   let drift = 0, ridgeAge = 0, stormAge = 0;
   const sunlight = new THREE.Color(0xe5b883), moonlight = new THREE.Color(0x5c6076);
@@ -75,6 +89,20 @@ export function createDust(scene: THREE.Scene, truck: ReturnType<typeof createTr
       const power = energy * (0.34 + 0.66 * t.softness);
       const d = t.direction, p = t.point;
       const depth = land.waterDepth(p.x, p.y, p.z);
+      // A loaded wheel breaks loose sand free on a grade. Gravity carries
+      // this material across and down the slope, independent of wind.
+      if (!depth && t.normal.y < 0.982 && t.softness > 0.18) {
+        const cut = Math.min(1, t.spin * 2.6 + Math.abs(t.slip) * 0.37 + Math.abs(d.y * t.speed) * 0.29);
+        slough[i] += cut * t.softness * land.sandCover(p.x, p.z) * dt * 86;
+        while (slough[i] >= 1) {
+          slough[i]--;
+          const fine = Math.random() < 0.27;
+          const speed = 0.72 + Math.random() * 2.8;
+          emit(SLIDE, p.x + rand() * 0.38, p.y, p.z + rand() * 0.38,
+            0.64 + Math.random(), fine ? 0.23 + Math.random() * 0.29 : 0.02 + Math.random() * 0.062, fine ? 0.27 : 0.87)
+            .set(t.normal.x * speed + rand() * 0.56, 0, t.normal.z * speed + rand() * 0.56);
+        }
+      }
       rates[i] += power * dt * (depth ? 345 : 82);
       const sign = truck.motion.reversing ? -1 : 1;
       while (rates[i] >= 1) {
@@ -90,16 +118,16 @@ export function createDust(scene: THREE.Scene, truck: ReturnType<typeof createTr
             .set(d.x * along - d.z * side, up, d.z * along + d.x * side);
           continue;
         }
-        const spray = Math.random() < 0.62;
+        const spray = Math.random() < 0.53;
         const x = p.x - d.x * sign * 0.23 + rand() * 0.2;
         const z = p.z - d.z * sign * 0.23 + rand() * 0.2;
         const kick = sign * (0.6 + power * (2 + 5 * Math.random()));
         if (spray) {
-          emit(SPRAY, x, p.y + 0.065, z, 0.32 + Math.random() * 0.39, 0.013 + 0.037 * power, 0.88)
+          emit(SPRAY, x, p.y + 0.065, z, 0.32 + Math.random() * 0.39, 0.009 + 0.026 * power, 0.83)
             .set(-d.x * kick + rand() * 2, 0.64 + power * Math.random() * 4.2, -d.z * kick + rand() * 2);
         } else {
-          emit(CLOUD, x, p.y + 0.13, z, 1.3 + Math.random() * 2.8, 0.66 + Math.random() * 1.16, 0.15 + 0.22 * power)
-            .set(-d.x * kick * 0.58 + rand() * 1.4, 0.22 + Math.random() * power, -d.z * kick * 0.58 + rand() * 1.4);
+          emit(CLOUD, x, p.y + 0.13, z, 1.6 + Math.random() * 2.65, 0.83 + Math.random() * 1.5, 0.13 + 0.18 * power)
+            .set(-d.x * kick * 0.65 + rand() * 1.86, 0.12 + Math.random() * power, -d.z * kick * 0.65 + rand() * 1.86);
         }
       }
     });
@@ -138,6 +166,18 @@ export function createDust(scene: THREE.Scene, truck: ReturnType<typeof createTr
       if (m.life <= 0) continue;
       const spray = m.type === SPRAY || m.type === SPLASH;
       const age = 1 - m.life / m.duration;
+      if (m.type === SLIDE) {
+        m.p.addScaledVector(m.v, dt);
+        m.p.y = groundAt(land.height, m.p.x, m.p.z, normal) + 0.018;
+        // Project gravity onto the triangle and let friction settle the grains.
+        const downhill = 9.81 * normal.y * dt;
+        m.v.x += downhill * normal.x;
+        m.v.z += downhill * normal.z;
+        m.v.multiplyScalar(Math.max(0, 1 - dt * 1.42));
+        positions.setXYZ(count, m.p.x, m.p.y, m.p.z);
+        sizes.setXYZ(count++, m.size, m.alpha * (1 - age * age), m.size < 0.1 ? 1 : 0);
+        continue;
+      }
       const coefficient = Math.min(1, dt * (spray ? 0.14 : 1.7));
       m.v.x += (wind.x - m.v.x) * coefficient;
       m.v.z += (wind.z - m.v.z) * coefficient;

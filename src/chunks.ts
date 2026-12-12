@@ -1,8 +1,8 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
+import { rippleGLSL, sandGLSL, sandLighting, type SandMaps } from './sand';
 import { softness } from './terrain';
 import type { Landscape } from './landscape';
-import type { createTruck } from './truck';
 
 export const CHUNK_SIZE = 64; // m
 export const CHUNK_CELLS = 32; // grid cells per side (2 m spacing)
@@ -12,7 +12,19 @@ const FAR_CELLS = CHUNK_CELLS / 4; // 8 m spacing is plenty under the haze
 const SKIRT = 8; // m a coarse chunk's edge hangs down, hiding cracks where it meets finer neighbours
 
 type Height = (x: number, z: number) => number;
-type GroundColor = (x: number, z: number, soft: number) => [number, number, number];
+
+// Gravel and sliding grains sit on the rendered triangle. Sampling the
+// continuous height instead can leave them hovering above sharp crests.
+export function groundAt(height: Height, x: number, z: number, normal?: THREE.Vector3) {
+  const step = CHUNK_SIZE / CHUNK_CELLS;
+  const x0 = Math.floor(x / step) * step, z0 = Math.floor(z / step) * step;
+  const a = height(x0 + step, z0), b = height(x0, z0 + step);
+  const right = x - x0 + z - z0 > step;
+  const h = right ? height(x0 + step, z0 + step) : height(x0, z0);
+  const dx = right ? h - b : a - h, dz = right ? h - a : b - h;
+  normal?.set(-dx, step, -dz).normalize();
+  return a + (dx * (x - x0 - step) + dz * (z - z0)) / step;
+}
 
 // Heights for chunk (cx, cz), centred at (cx, cz) * CHUNK_SIZE, in Rapier's heightfield layout
 // (column-major: consecutive values walk along z). Samples sit on one world-aligned grid, so
@@ -29,11 +41,10 @@ export function chunkHeights(height: Height, cx: number, cz: number, cells = CHU
   return heights;
 }
 
-export function createChunks(world: RAPIER.World, scene: THREE.Scene, height: Height, groundColor: GroundColor, landscape?: Landscape) {
+export function createChunks(world: RAPIER.World, scene: THREE.Scene, landscape: Landscape, sand: SandMaps) {
+  const { height, groundColor } = landscape;
   const air = { value: new THREE.Vector2() };
-  const shadow = { value: new THREE.Vector4() };
-  const patches = { value: Array.from({ length: 4 }, () => new THREE.Vector4()) };
-  const material = createSandMaterial(air, shadow, patches);
+  const material = createSandMaterial(sand, air);
   const color = new THREE.Color();
   const chunks = new Map<string, { cx: number; cz: number; mesh: THREE.Mesh; collider: RAPIER.Collider }>();
   const far = new Map<string, { cx: number; cz: number; mesh: THREE.Mesh }>();
@@ -49,7 +60,7 @@ export function createChunks(world: RAPIER.World, scene: THREE.Scene, height: He
     const geometry = new THREE.PlaneGeometry(1, 1, m - 1, m - 1).rotateX(-Math.PI / 2);
     const { position, normal } = geometry.attributes;
     const colors = new Float32Array(m * m * 3);
-    const surfaceType = new Float32Array(m * m * 3);
+    const surfaceType = new Float32Array(m * m * 4);
     // Plane vertices run x-fastest from -z to +z; heights run z-fastest.
     for (let zi = 0; zi < m; zi++) {
       for (let xi = 0; xi < m; xi++) {
@@ -62,18 +73,17 @@ export function createChunks(world: RAPIER.World, scene: THREE.Scene, height: He
         normal.setXYZ(v, at(i - 1, j) - at(i + 1, j), 2 * step, at(i, j - 1) - at(i, j + 1));
         const soft = softness(heights[j + i * n], at(i + 1, j), at(i - 1, j), at(i, j + 1), at(i, j - 1), step); // reuses the grid's heights
         const [r, g, b] = groundColor(x0 + i * step, z0 + j * step, soft);
-        if (landscape) {
-          const { kind, weight, wall } = landscape.sample(x0 + i * step, z0 + j * step);
-          surfaceType[v * 3] = kind === 2 ? weight : 0;
-          surfaceType[v * 3 + 1] = kind === 3 ? weight : 0;
-          surfaceType[v * 3 + 2] = wall * weight;
-        }
+        const { kind, weight, wall } = landscape.sample(x0 + i * step, z0 + j * step);
+        surfaceType[v * 4] = kind === 2 ? weight : 0;
+        surfaceType[v * 4 + 1] = kind === 3 ? weight : 0;
+        surfaceType[v * 4 + 2] = wall * weight;
+        surfaceType[v * 4 + 3] = soft;
         color.setRGB(r, g, b, THREE.SRGBColorSpace).toArray(colors, v * 3); // to linear working space
       }
     }
     geometry.normalizeNormals();
     geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    geometry.setAttribute('surfaceType', new THREE.BufferAttribute(surfaceType, 3));
+    geometry.setAttribute('surfaceType', new THREE.BufferAttribute(surfaceType, 4));
     geometry.computeBoundingSphere();
 
     const mesh = new THREE.Mesh(geometry, material);
@@ -145,36 +155,30 @@ export function createChunks(world: RAPIER.World, scene: THREE.Scene, height: He
     }
   }
 
-  function contactShadow(truck: ReturnType<typeof createTruck>, heading: THREE.Vector3) {
-    const { x, z } = truck.mesh.position;
-    shadow.value.set(x, z, heading.x, heading.z);
-    for (let i = 0; i < truck.tyres.length; i++) {
-      const { point, load } = truck.tyres[i];
-      patches.value[i].set(point.x, point.y, point.z, Math.min(1, load / 2500));
-    }
-  }
-  return { update, contactShadow, atmosphere: (time: number, heat: number) => air.value.set(time, heat) };
+  return { update, atmosphere: (time: number, heat: number) => air.value.set(time, heat) };
 }
 
 // Sand: rough PBR, with wind ripples (crests across the +x wind) shaded in near the camera and broad tone drift.
-function createSandMaterial(air: { value: THREE.Vector2 }, shadow: { value: THREE.Vector4 }, patches: { value: THREE.Vector4[] }) {
+function createSandMaterial(sand: SandMaps, air: { value: THREE.Vector2 }) {
   const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92 });
   material.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, { air, vehiclePose: shadow, patches });
-    shader.vertexShader = 'attribute vec3 surfaceType; varying vec3 vWorld, vSurface;\n' + shader.vertexShader.replace('#include <project_vertex>', `
+    Object.assign(shader.uniforms, sand, { air });
+    shader.vertexShader = 'attribute vec4 surfaceType; varying vec3 vWorld; varying vec4 vSurface;\n' + shader.vertexShader.replace('#include <project_vertex>', `
       #include <project_vertex>
       vSurface = surfaceType;
       vWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;`);
     shader.fragmentShader = `
-      varying vec3 vWorld, vSurface;
+      varying vec3 vWorld;
+      varying vec4 vSurface;
       uniform vec2 air;
-      uniform vec4 vehiclePose, patches[4];
       float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
       float vnoise(vec2 p) {
         vec2 i = floor(p), f = fract(p);
         f = f * f * (3.0 - 2.0 * f);
         return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
       }
+      ${sandGLSL}
+      ${rippleGLSL}
       float crust(vec2 p) {
         vec2 cell = floor(p);
         vec2 f = fract(p);
@@ -188,13 +192,19 @@ function createSandMaterial(air: { value: THREE.Vector2 }, shadow: { value: THRE
         }
         return sqrt(best.y) - sqrt(best.x);
       }
-    ` + shader.fragmentShader
+    ` + sandLighting(shader.fragmentShader)
       .replace('#include <color_fragment>', `
         #include <color_fragment>
-        diffuseColor.rgb *= 0.87 + 0.24 * vnoise(vWorld.xz * 0.04) * vnoise(vWorld.xz * 0.011 + 7.0);
         vec2 st = vWorld.xz;
         float grit = vnoise(st * 2.8);
         float cliff = smoothstep(0.014, 0.48, vSurface.z);
+        float cover = 1. - max(max(vSurface.x, vSurface.y), cliff);
+        vec3 scan = sandSample(st);
+        float coarse = mix(0.57, 0.19, vSurface.w);
+        float stain = vnoise(st * vec2(.036, .064)) - 0.5;
+        float drift = vnoise(st * vec2(.39, .061) + 2.8 * stain) - 0.5;
+        diffuseColor.rgb *= mix(vec3(1.), vec3(1. + coarse * (scan.z - 1.) + 0.055 * drift) +
+          vec3(0.068, 0.152, 0.225) * stain, cover);
         float rockHeight = vWorld.y + vnoise(st * 0.063) * 1.8 + vnoise(st * 0.39) * 0.29;
         float strata = vnoise(vec2(rockHeight * 1.3, st.x * 0.028));
         float veins = smoothstep(0.66, 0.98, sin(rockHeight * 5.3 + vnoise(st * 0.14)));
@@ -214,39 +224,12 @@ function createSandMaterial(air: { value: THREE.Vector2 }, shadow: { value: THRE
         float shimmer = vnoise(vec2(distanceXZ * 0.39 - air.x, vWorld.z * 0.037 + 0.14 * air.x));
         float heat = air.y * vSurface.x * grazing * smoothstep(46.0, 170.0, distanceXZ);
         outgoingLight = mix(outgoingLight, vec3(0.72, 0.88, 1.04), heat * (0.42 + 0.44 * shimmer));
-        // Local occlusion anchors each tyre without a full-screen shading pass.
-        vec2 delta = vWorld.xz - vehiclePose.xy;
-        if (dot(delta, delta) < 14.0) {
-          float load = 0.0, contact = 0.0;
-          for (int i = 0; i < 4; i++) {
-            vec3 diff = vWorld - patches[i].xyz;
-            contact += patches[i].w * exp(-dot(diff, diff) * 11.0);
-            load += patches[i].w * 0.25;
-          }
-          vec2 offset = vec2(dot(delta, vehiclePose.zw), dot(delta, vec2(-vehiclePose.w, vehiclePose.z)));
-          vec2 edge = max(abs(offset) - vec2(1.48, 0.47), 0.0);
-          outgoingLight *= (1.0 - load * 0.53 * exp(-dot(edge, edge) * 1.92)) * (1.0 - min(0.84, contact * 0.88));
-        }
         #include <opaque_fragment>`)
       .replace('#include <normal_fragment_maps>', `
         #include <normal_fragment_maps>
         vec3 up = (vec4(normal, 0.0) * viewMatrix).xyz; // world-space normal
-        // Wind ripples (~11 cm): crests across the +x wind, wandering and branching, patchy, steep on the lee side.
-        vec2 p = vWorld.xz;
-        float bend = 0.35 * vnoise(p * 0.6) + 0.12 * vnoise(p * 2.3);
-        float phase = (p.x + bend + 0.25 * vnoise(p * vec2(0.4, 1.6))) / 0.11;
-        float saw = fract(phase);
-        float lee = 0.8; // fraction of each ripple that is the gentle windward rise
-        float slope = saw < lee ? 1.0 / lee : -1.0 / (1.0 - lee); // height derivative of a sawtooth crest
-        slope = mix(slope, 0.0, smoothstep(0.0, 0.08, -abs(saw - lee) + 0.08) * 0.5); // round the crest and trough
-        float rippled = smoothstep(0.25, 0.7, vnoise(p * 0.08 + 3.0)) * (0.6 + 0.4 * vnoise(p * 0.9)); // smooth sand between ripple fields
-        float detail = clamp(1.0 - fwidth(phase) / 0.6, 0.0, 1.0); // fade out well before the pixel grid aliases them
-        float ripple = 0.072 * rippled * detail * smoothstep(0.8, 0.95, up.y) * (1.0 - max(vSurface.x, vSurface.y));
-        ripple += 0.027 * sin(10.0 * p.x + 4.0 * bend) * (1.0 - smoothstep(0.04, 0.31, fwidth(p.x))) * (1.0 - vSurface.x);
-        up = normalize(up - vec3(slope * ripple, 0.0, 0.0));
-        // Grain: fine speckle so close sand isn't plastic.
-        float grain = (vnoise(p * 40.0) - 0.5) * 0.12 * clamp(1.0 - fwidth(p.x * 40.0), 0.0, 1.0);
-        up = normalize(up + vec3(grain, 0.0, grain * 0.7) + cliff * vec3(erosion * 0.36, 0.16 * veins, (grit - 0.5) * 0.22));
+        vec2 relief = cover * coarse * scan.xy - sandRipples(st, up.y, cover);
+        up = normalize(up + vec3(relief.x, 0., relief.y) + cliff * vec3(erosion * 0.36, 0.16 * veins, (grit - 0.5) * 0.22));
         up = normalize(up + vec3(seam * 0.083, 0.0, seam * -0.024));
         normal = normalize((viewMatrix * vec4(up, 0.0)).xyz);`);
   };

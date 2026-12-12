@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { expect, test } from 'vitest';
 import { createGroundColor, createHeight, createSoftness, regionWeights } from './terrain';
 import { createTracks } from './tracks';
+import { createSand } from './sand';
 import type { createTruck } from './truck';
 
 function setup(soft = 1, slope = 0) {
@@ -17,7 +18,12 @@ function setup(soft = 1, slope = 0) {
       wheelContactNormal: () => new THREE.Vector3(0, 1, -slope).normalize(),
     },
   } as unknown as ReturnType<typeof createTruck>;
-  const tracks = createTracks(scene, truck, (_x, z) => z * slope, () => soft, createGroundColor('dune'));
+  const height = (_x: number, z: number) => z * slope;
+  const texture = { value: new THREE.Texture() };
+  const maps = createSand({ minerals: texture, grains: texture }, height);
+  const tracks = createTracks(scene, truck, {
+    height, softness: () => soft, groundColor: createGroundColor('dune'), sandCover: () => 1,
+  }, maps.uniforms);
   const mesh = scene.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
   return { tracks, point, mesh, contact: (value: boolean) => { touching = value; } };
 }

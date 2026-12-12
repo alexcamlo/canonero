@@ -9,7 +9,7 @@ export type Journal = {
   trail: RoutePoint[]; explored: RoutePoint[]; discoveries: Site[]; pin?: Position & { name?: string };
 };
 export type Journey = {
-  version: 1; seed: string; clock: number; elapsed: number; view: View;
+  version: 1 | 2; seed: string; clock: number; elapsed: number; view: View;
   truck: TruckSave; journal: Journal; tracks: TrackSample[];
 };
 const PREFIX = 'canonero:journey:';
@@ -62,7 +62,7 @@ export function decodeJourney(raw: string, seed: string): Journey | undefined {
   try {
     const data: Journey = JSON.parse(raw);
     const { truck: v, journal: j } = data;
-    if (data.version !== 1 || data.seed !== seed || !unit(data.clock) || !finite(data.elapsed) || data.elapsed < 0
+    if ((data.version !== 1 && data.version !== 2) || data.seed !== seed || !unit(data.clock) || !finite(data.elapsed) || data.elapsed < 0
       || !['chase', 'hood', 'driver'].includes(data.view)) return;
     if (!tuple(v.position, 3) || !tuple(v.rotation, 4) || Math.abs(Math.hypot(...v.rotation) - 1) > 0.01
       || !tuple(v.velocity, 3) || !tuple(v.angular, 3) || Math.hypot(...v.velocity) > 175 || Math.hypot(...v.angular) > 120
@@ -85,8 +85,24 @@ export function latestSeed() {
   try { return localStorage.getItem(LATEST) || undefined; } catch { return; }
 }
 
-export function loadJourney(seed: string) {
-  try { return decodeJourney(localStorage.getItem(PREFIX + seed) ?? '', seed); } catch { return; }
+// Old saves stored absolute elevations. Apply only the new sand relief,
+// preserving clearance (including mid-jump), wheel history and momentum.
+export function alignJourney(data: Journey, offset: (x: number, z: number) => number) {
+  if (data.version === 2) return;
+  const p = data.truck.position;
+  p[1] += offset(p[0], p[2]);
+  for (const board of data.truck.boards) board.y += offset(board.x, board.z);
+  for (const track of data.tracks) track[3] += offset(track[2], track[4]);
+  for (const site of data.journal.discoveries) site.y += offset(site.x, site.z);
+  data.version = 2;
+}
+
+export function loadJourney(seed: string, offset: (x: number, z: number) => number) {
+  try {
+    const data = decodeJourney(localStorage.getItem(PREFIX + seed) ?? '', seed);
+    if (data) alignJourney(data, offset);
+    return data;
+  } catch { return; }
 }
 
 export function saveJourney(data: Journey) {

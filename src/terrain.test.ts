@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
-import { CHUNK_CELLS, chunkHeights } from './chunks';
+import { Vector3 } from 'three';
+import { CHUNK_CELLS, chunkHeights, groundAt } from './chunks';
 import { createGroundColor, createHeight, createSoftness, findFlatSpot, regionWeights, softness } from './terrain';
 
 const samples = [
@@ -89,6 +90,20 @@ describe('chunkHeights', () => {
   // Rapier heightfield layout: column-major, consecutive values walk along z.
   const at = (h: Float32Array, xi: number, zi: number) => h[zi + xi * N];
   const height = createHeight('dune');
+
+  test('grains follow both triangle faces and share heights on the diagonal and chunk edges', () => {
+    const h = (x: number, z: number) => x * z;
+    const n = new Vector3();
+    expect(groundAt(h, 0.6, 0.1, n)).toBeCloseTo(0);
+    expect(n.y).toBe(1);
+    expect(groundAt(h, 1.8, 1.5, n)).toBeCloseTo(2.6);
+    expect(n.x / n.y).toBeCloseTo(-2);
+    expect(n.z / n.y).toBeCloseTo(-2);
+    expect(groundAt(h, 1, 1)).toBe(0);
+    for (const x of [-32, 32]) {
+      expect(groundAt(height, x, -0.5)).toBeCloseTo(0.25 * height(x, -2) + 0.75 * height(x, 0));
+    }
+  });
 
   test('a chunk edge matches its east neighbour', () => {
     const a = chunkHeights(height, -3, 2);

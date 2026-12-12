@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import type { createGroundColor, createHeight, createSoftness } from './terrain';
+import type { Landscape } from './landscape';
+import { sandGLSL, sandLighting, type SandMaps } from './sand';
 import type { createTruck } from './truck';
 
 // Wheel, time, world contact, lateral angle, sinkage. A negative angle offset
@@ -17,10 +18,10 @@ const TRACKS = {
 export function createTracks(
   scene: THREE.Scene,
   truck: ReturnType<typeof createTruck>,
-  height: ReturnType<typeof createHeight>,
-  softness: ReturnType<typeof createSoftness>,
-  groundColor: ReturnType<typeof createGroundColor>,
+  land: Pick<Landscape, 'height' | 'softness' | 'groundColor' | 'sandCover'>,
+  sand: SandMaps,
 ) {
+  const { height, softness, groundColor } = land;
   const wheelCount = truck.vehicle.numWheels();
   const count = wheelCount * TRACKS.segmentsPerWheel * 6;
   const geometry = new THREE.BufferGeometry();
@@ -36,7 +37,7 @@ export function createTracks(
   born.array.fill(-1e9);
   const groove = attribute('groove', 2); // across (-1..1), along (m)
   const across = attribute('across', 3);
-  const depth = attribute('depth', 1);
+  const depth = attribute('depth', 2); // indentation, sand cover
   const attributes = [position, normal, color, born, groove, across, depth];
   const uTime = { value: 0 };
 
@@ -51,14 +52,15 @@ export function createTracks(
     polygonOffsetFactor: -1,
   });
   material.onBeforeCompile = (shader) => {
-    shader.uniforms.uTime = uTime;
+    Object.assign(shader.uniforms, sand, { uTime });
     const varying = `
-      varying float vBorn, vDepth;
+      varying float vBorn, vDepth, vCover;
       varying vec2 vGroove;
-      varying vec3 vAcross;
+      varying vec3 vAcross, vWorld;
     `;
     shader.vertexShader = `
-      attribute float born, depth;
+      attribute float born;
+      attribute vec2 depth;
       attribute vec2 groove;
       attribute vec3 across;
       ${varying}
@@ -66,30 +68,46 @@ export function createTracks(
     shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', `
       #include <begin_vertex>
       vBorn = born;
-      vDepth = depth;
+      vDepth = depth.x;
+      vCover = depth.y;
+      vWorld = position; // the contact strip is already in world space
       vGroove = groove;
       vAcross = normalMatrix * across;
     `);
-    shader.fragmentShader = `uniform float uTime;\n${varying}` + shader.fragmentShader;
-    shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', `
-      #include <color_fragment>
-      float age = clamp(1.0 - (uTime - vBorn) / ${TRACKS.fade.toFixed(1)}, 0.0, 1.0);
-      float irregular = (sin(vGroove.y * 7.3 + sin(vGroove.y * 2.1)) + 0.4 * sin(vGroove.y * 19.7)) * 0.025;
-      float x = abs(vGroove.x + irregular);
-      float edge = 1.0 - smoothstep(0.86, 1.0, x);
-      diffuseColor.a *= age * edge * smoothstep(0.0, 0.3, vDepth);
-      float tread = smoothstep(0.15, 0.45, sin(46.0 * vGroove.y + 3.8 * x));
-      diffuseColor.rgb *= 1.0 - (0.11 + 0.14 * tread) * (1.0 - smoothstep(0.36, 0.72, x)) * (1.0 - smoothstep(0.015, 0.08, fwidth(vGroove.y)));
-    `);
-    // Render the shoulders here. The tyre-width compaction grid lives in ruts.ts.
-    shader.fragmentShader = shader.fragmentShader.replace('#include <normal_fragment_begin>', `
-      #include <normal_fragment_begin>
-      float wall = smoothstep(0.28, 0.52, x) * (1.0 - smoothstep(0.52, 0.72, x));
-      float berm = smoothstep(0.65, 0.8, x) * (1.0 - smoothstep(0.8, 1.0, x));
-      float detail = 1.0 - smoothstep(0.15, 0.7, fwidth(vGroove.x));
-      float slope = sign(vGroove.x) * (0.85 * wall - 0.5 * berm) * vDepth * detail;
-      normal = normalize(vNormal - normalize(vAcross) * slope);
-    `);
+    shader.fragmentShader = `uniform float uTime;\n${varying}${sandGLSL}` + sandLighting(shader.fragmentShader)
+      .replace('#include <color_fragment>', `
+        #include <color_fragment>
+        float age = clamp(1.0 - (uTime - vBorn) / ${TRACKS.fade.toFixed(1)}, 0.0, 1.0);
+        float cover = vCover;
+        vec3 scan = sandSample(vWorld.xz);
+        float pressure = smoothstep(0.04, 0.88, vDepth);
+        float detail = 1. - smoothstep(.055, .39, fwidth(vGroove.x));
+        float spill = sin(6.7 * vGroove.y + sin(vGroove.y * 8.7) + 1.7 * vGroove.x);
+        float scatter = .32 * (scan.z - 1.) + .05 * spill;
+        float x = abs(vGroove.x) + scatter * detail;
+        float bed = 1. - smoothstep(.38, .68, x);
+        float edge = 1. - smoothstep(.71, .98, x);
+        diffuseColor.a *= age * edge * smoothstep(0., .26, vGroove.y) * (.17 + .83 * cover) * (.47 + .53 * smoothstep(.05, .29, vDepth));
+
+        // Stagger the shoulder lugs and centre blocks. Filter the tread
+        // independently of the wider rut so it fades first at distance.
+        float phase = vGroove.y * 13.9;
+        float footprint = (1. - smoothstep(.13, .52, fwidth(phase))) * detail;
+        float lug = sin(6.28318 * (phase + x * .87 + .22 * sign(vGroove.x) + .43 * smoothstep(.25, .31, x)));
+        float tread = footprint * (smoothstep(-.4, .4, lug) - .5) * bed;
+        float shoulder = smoothstep(.57, .73, x) * (1. - smoothstep(.73, .94, x));
+        diffuseColor.rgb *= (1. + (.31 + .45 * shoulder) * (scan.z - 1.))
+          * (1. - bed * (.23 + .20 * pressure) - tread * .33 + shoulder * .11);
+      `)
+      .replace('#include <normal_fragment_begin>', `
+        #include <normal_fragment_begin>
+        float wall = smoothstep(.36, .58, x) * (1. - smoothstep(.58, .73, x));
+        float berm = smoothstep(.71, .82, x) * (1. - smoothstep(.82, .98, x));
+        float slope = sign(vGroove.x) * (.66 * wall - .53 * berm) * (.19 + .81 * pressure)
+          * (1. + .24 * spill) * detail;
+        vec3 grain = mat3(viewMatrix) * vec3(scan.x, 0., scan.y);
+        normal = normalize(vNormal - normalize(vAcross) * slope + grain * (.28 + .54 * shoulder));
+      `);
   };
   const mesh = new THREE.Mesh(geometry, material);
   mesh.receiveShadow = true;
@@ -98,7 +116,7 @@ export function createTracks(
 
   const footprint = () => ({
     point: new THREE.Vector3(), side: new THREE.Vector3(), normal: new THREE.Vector3(),
-    color: new THREE.Color(), depth: 0, width: 0, along: 0,
+    color: new THREE.Color(), depth: 0, cover: 0, width: 0, along: 0,
   });
   const last = Array.from({ length: wheelCount }, footprint);
   const current = footprint();
@@ -116,7 +134,7 @@ export function createTracks(
     born.setX(vertex, time);
     groove.setXY(vertex, sign, p.along);
     across.setXYZ(vertex, p.side.x, p.side.y, p.side.z);
-    depth.setX(vertex, p.depth);
+    depth.setXY(vertex, p.depth, p.cover);
   }
 
   const history = new Array<TrackSample>(2048);
@@ -134,6 +152,7 @@ export function createTracks(
     current.side.y = -(contactNormal.x * side.x + contactNormal.z * side.z) / Math.max(0.4, contactNormal.y);
     groundColor(point.x, point.z, soft, rgb);
     current.color.setRGB(rgb[0], rgb[1], rgb[2], THREE.SRGBColorSpace);
+    current.cover = land.sandCover(point.x, point.z);
     current.depth = 0.08 + soft * (0.55 + 0.65 * sink) * (0.9 + 0.1 * Math.sin(point.x * 2.3 + Math.sin(point.z * 1.7)));
     current.width = TRACKS.width / 2 * (1 + 0.025 * Math.sin(point.x * 3.7 + point.z * 2.3) + 0.015 * Math.sin(point.x * 8.1 - point.z));
     current.along = touching[i] ? previous.along + distance : 0;
@@ -157,6 +176,7 @@ export function createTracks(
     previous.normal.copy(current.normal);
     previous.color.copy(current.color);
     previous.depth = current.depth;
+    previous.cover = current.cover;
     previous.width = current.width;
     previous.along = current.along;
     const angle = Math.atan2(side.z, side.x) - (touching[i] ? 0 : 10);

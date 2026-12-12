@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { createJournal, decodeJourney, type Journey } from './journey';
+import { alignJourney, createJournal, decodeJourney, type Journey } from './journey';
 import type { Site } from './sites';
 
 const spring: Site = { id: 'oasis/0/1', kind: 'oasis', x: -40, y: 1.25, z: 920 };
@@ -18,10 +18,26 @@ test('a saved drive round trips without losing precision or leaking between worl
   expect(decodeJourney(serialized, 'explore')).toEqual(trip);
   expect(decodeJourney(serialized, 'different')).toBeUndefined();
   expect(decodeJourney('invalid', 'explore')).toBeUndefined();
+  expect(decodeJourney(JSON.stringify({ ...trip, version: 3 }), 'explore')).toBeUndefined();
   for (const bad of [{ rotation: [0, 0, 0, 0] }, { gear: 9 }, { velocity: [1, 2, Infinity] },
     { position: [0, 0] }, { boards: [null, null] }, { ruts: [[1, 2, -5]] }]) {
     expect(decodeJourney(JSON.stringify({ ...trip, truck: { ...trip.truck, ...bad } }), 'explore')).toBeUndefined();
   }
+});
+
+test('a legacy drive follows new dune elevations only once and keeps its momentum', () => {
+  const saved = structuredClone(trip);
+  saved.truck.boards = [1, -1].map((z) => ({ x: 200, y: 1, z, yaw: 0, slope: 0.1 }));
+  const drift = (x: number, z: number) => (x + z) / 1000;
+  alignJourney(saved, drift);
+  expect(saved.truck.position).toEqual([108.35, 18.2 + drift(108.35, -15), -15]);
+  expect(saved.truck.velocity).toEqual(trip.truck.velocity);
+  expect(saved.truck.boards.map(b => b.y)).toEqual([1.201, 1.199]);
+  expect(saved.tracks[0][3]).toBe(18.2 + drift(101.5, -15));
+  expect(saved.journal.discoveries[0].y).toBe(spring.y + drift(spring.x, spring.z));
+  const resumed = decodeJourney(JSON.stringify(saved), saved.seed)!;
+  alignJourney(resumed, drift);
+  expect(resumed).toEqual(saved);
 });
 
 test('the journal reveals new ground, records turns, announces discoveries once and clears an arrived pin', () => {

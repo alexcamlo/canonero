@@ -1,7 +1,27 @@
 import { expect, test } from 'vitest';
 import { createLandscape, DISTRICT as D } from './landscape';
 import { createSurvey, destinations } from './sites';
+import { createHeight } from './terrain';
 import { createWeather } from './weather';
+
+test('secondary drifts shape sand outside the starting basin without lifting rock, salt or water', () => {
+  const seed = 'wind-carved';
+  const base = createHeight(seed);
+  const { duneOffset, height, spawn } = createLandscape(seed);
+  expect(height(spawn.x, spawn.z)).toBe(base(spawn.x, spawn.z));
+  for (const [x, z] of [[D, 0], [0, -D], [0, D]]) expect(duneOffset(x, z)).toBe(0);
+  let low = 0, high = 0, steepest = 0;
+  for (let x = -420; x <= 420; x += 2) {
+    const drift = duneOffset(x, 210);
+    expect(height(x, 210) - base(x, 210)).toBeCloseTo(drift, 9);
+    steepest = Math.max(steepest, Math.abs(duneOffset(x + 2, 210) - drift) / 2);
+    low = Math.min(low, drift);
+    high = Math.max(high, drift);
+  }
+  expect(low).toBeLessThan(-0.5);
+  expect(high).toBeGreaterThan(0.75);
+  expect(steepest).toBeLessThan(0.31);
+});
 
 test('adjoining regions have no height steps or seams across district boundaries', () => {
   const { height } = createLandscape('pass');

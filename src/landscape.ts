@@ -1,5 +1,5 @@
 import { createNoise2D } from 'simplex-noise';
-import { createGroundColor, createHeight, createSoftness, prng, regionWeights, smooth } from './terrain';
+import { createDrifts, createGroundColor, createHeight, createSoftness, findFlatSpot, prng, regionWeights, smooth } from './terrain';
 
 export type Position = { x: number; z: number };
 export const DISTRICT = 920;
@@ -14,6 +14,9 @@ const salt = [0.904, 0.874, 0.78];
 // Seeded terrain and the survey map use these same world-space functions.
 export function createLandscape(seed: string) {
   const dunes = createHeight(seed);
+  const drifts = createDrifts(seed);
+  // Keep the original firm starting basin and the survey's seed origin.
+  const spawn = findFlatSpot(dunes, createSoftness(dunes), 0, 0, 150, 10);
   const sand = createGroundColor(seed);
   const duneWeights = regionWeights(seed);
   const random = prng(seed + '/bedrock');
@@ -58,9 +61,18 @@ export function createLandscape(seed: string) {
     return field;
   }
 
+  function duneOffset(x: number, z: number, area = sample(x, z)) {
+    const sand = area.kind === 4 ? 1 : 1 - area.weight;
+    if (!sand) return 0;
+    const distance = Math.sqrt((x - spawn.x) ** 2 + (z - spawn.z) ** 2);
+    return sand * smooth((distance - 60) / 64) * drifts(x, z);
+  }
+
   function height(x: number, z: number) {
-    const { kind, weight, wall, dx, dz } = sample(x, z);
-    if (weight === 0) return dunes(x, z);
+    const area = sample(x, z);
+    const { kind, weight, wall, dx, dz } = area;
+    const drift = duneOffset(x, z, area);
+    if (weight === 0) return dunes(x, z) + drift;
     let bed = 0;
     if (kind === 1) {
       const relief = 29 + 10 * noise(x / 134, z / 125) + 3 * noise(x / 24, z / 23);
@@ -80,7 +92,7 @@ export function createLandscape(seed: string) {
       const arms = Math.cos(5 * angle + r / 156 + phase);
       bed = 106 * (1 - smooth(r / 338)) + Math.min(1, r / 100) * (10 * arms + 5 * noise(x / 105, z / 110));
     }
-    return weight === 1 ? bed : weight * bed + (1 - weight) * dunes(x, z);
+    return (weight === 1 ? bed : weight * bed + (1 - weight) * dunes(x, z)) + drift;
   }
 
   const loose = createSoftness(height);
@@ -115,6 +127,14 @@ export function createLandscape(seed: string) {
     return duneWeights(x, z)[2] > 0.62 ? 4 : 0;
   }
 
+  // Match the sand mask used when shading the terrain, including the
+  // drivable sandy floor between the sandstone walls.
+  function sandCover(x: number, z: number) {
+    const { kind, weight, wall } = sample(x, z);
+    if (kind === 2 || kind === 3) return 1 - weight;
+    return 1 - smooth((wall * weight - 0.014) / 0.466);
+  }
+
   // Only the spring has a water plane. Salt flats and low dunes can also
   // have negative elevations, but their tyre contacts stay dry.
   function waterDepth(x: number, y: number, z: number) {
@@ -122,6 +142,6 @@ export function createLandscape(seed: string) {
     const { kind, dx, dz } = sample(x, z);
     return kind === 3 && Math.hypot(dx / 1.5, dz) < SPRING_RADIUS ? -y : 0;
   }
-  return { height, softness, groundColor, district, region, sample, pass, waterDepth };
+  return { height, softness, groundColor, district, region, sample, pass, waterDepth, spawn, duneOffset, sandCover };
 }
 export type Landscape = ReturnType<typeof createLandscape>;

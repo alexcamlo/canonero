@@ -33,8 +33,8 @@ export function regionWeights(seed: string) {
 }
 
 // Per-region sand tones (sRGB 0-1).
-const GROUND = [[0.86, 0.66, 0.44], [0.84, 0.58, 0.36], [0.82, 0.5, 0.3]]; // measured-sand-like albedo, not poster orange
-const LOOSE = { tone: [0.9, 0.76, 0.58], mix: 0.3 }; // loose sand reads paler, like fresh slip-face sand
+const GROUND = [[0.817, 0.642, 0.408], [0.823, 0.602, 0.349], [0.796, 0.57, 0.326]];
+const LOOSE = { tone: [0.924, 0.742, 0.488], mix: 0.3 }; // loose sand reads paler, like fresh slip-face sand
 
 // Ground colour at world (x, z): region palettes blended by weight, paled by softness so soft sand can be read.
 export function createGroundColor(seed: string) {
@@ -52,6 +52,30 @@ export function createGroundColor(seed: string) {
 
 // Ridge crest softening: smaller = crisper crest lines.
 const CREST = { transverse: 0.12, star: 0.006 };
+
+// A long stoss slope, a short slip face, and a rounded foot and brink so
+// the surface and its first derivative agree when the phase wraps.
+function ridgeProfile(phase: number, skew: number, e: number) {
+  const t = phase - Math.floor(phase);
+  const u = t < skew ? t / skew : (1 - t) / (1 - skew);
+  const profile = u < e ? u * u / (2 * e) : u > 1 - e ? 1 - e - (1 - u) ** 2 / (2 * e) : u - e / 2;
+  return profile / (1 - e);
+}
+
+// Secondary crests curl and die out along the main dunes. Long, shallow
+// channels aligned with the wind separate the tongues of deposited sand.
+export function createDrifts(seed: string) {
+  const random = prng(seed + '/drifts');
+  const noise = createNoise2D(random);
+  const phase = random() * 100;
+  return (x: number, z: number) => {
+    const bend = noise(x / 179, z / 95);
+    const supply = smooth(0.52 + 0.77 * noise(x / 142 + phase, z / 123));
+    const crest = ridgeProfile(x / 67 + 0.17 * bend + phase, 0.77, 0.14);
+    const channel = noise(x / 98, z / 27 + 0.27 * bend + phase);
+    return (crest - 0.39) * (0.32 + 2.35 * supply) - 0.26 * channel * channel;
+  };
+}
 
 // Terrain height in metres at world (x, z); a pure function of the seed.
 export function createHeight(seed: string) {
@@ -71,13 +95,8 @@ export function createHeight(seed: string) {
   const rolling = (x: number, z: number) => swell(x * 0.0033, z * 0.0033) * dunes.rollingAmplitude;
   const transverse = (x: number, z: number) => {
     const phase = x * dunes.ridgeFrequency + warp(x * 0.0005, z * 0.004) * 0.4;
-    const t = phase - Math.floor(phase);
-    const u = t < dunes.skew ? t / dunes.skew : (1 - t) / (1 - dunes.skew);
-    // Round the brink and trough without steepening the planar faces or making seams at the wrap.
-    const e = CREST.transverse;
-    const profile = u < e ? u * u / (2 * e) : u > 1 - e ? 1 - e - (1 - u) ** 2 / (2 * e) : u - e / 2;
     const saddle = 0.3 + 0.7 * smooth((ridge(x * 0.0008, z * 0.006) + 1) * 0.75);
-    return dunes.ridgeAmplitude * saddle * profile / (1 - e);
+    return dunes.ridgeAmplitude * saddle * ridgeProfile(phase, dunes.skew, CREST.transverse);
   };
   // Star dune shape, 0..1, at unit frequency. Intersect three ridge directions to make peaks with radial arms.
   const starShape = (x: number, z: number) => {
