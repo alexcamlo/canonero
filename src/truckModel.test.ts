@@ -14,21 +14,116 @@ async function readModel() {
   return scene;
 }
 
-test('truck materials use matte diffuse lighting without changing paint or lamp identity', async () => {
+test('the exported truck has paired edges, unique triangles and consistent normals', async () => {
+  const model = await readModel();
+  model.updateMatrixWorld(true);
+  const faces = new Set<string>();
+  const edges = new Set<string>();
+  let pairs = 0;
+  model.traverse((node) => {
+    if (!(node instanceof THREE.Mesh)) return;
+    const geometry: THREE.BufferGeometry = node.geometry;
+    const { position, normal } = geometry.attributes;
+    const triangle = new THREE.Triangle();
+    const faceNormal = new THREE.Vector3();
+    const vertexNormal = new THREE.Vector3();
+    // Creases and material boundaries can split a physical vertex across indices or meshes.
+    const points = Array.from({ length: position.count }, (_, i) =>
+      new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(node.matrixWorld).toArray().join(','));
+    for (let i = 0; i < (geometry.index?.count ?? position.count); i += 3) {
+      const indices = [0, 1, 2].map((j) => geometry.index?.getX(i + j) ?? i + j);
+      const vertices = indices.map((j) => points[j]);
+      const label = `${node.name} triangle ${i / 3}`;
+      const key = [...vertices].sort().join('/');
+      if (faces.has(key)) throw new Error(`Duplicate ${label}`);
+      faces.add(key);
+      triangle.setFromAttributeAndIndices(position, indices[0], indices[1], indices[2]).getNormal(faceNormal);
+      if (!indices.every((j) => vertexNormal.fromBufferAttribute(normal, j).dot(faceNormal) > 0)) {
+        throw new Error(`Collapsed or inverted ${label}`);
+      }
+      // Each edge of a closed mesh occurs once in each direction.
+      for (let j = 0; j < 3; j++) {
+        const from = vertices[j], to = vertices[(j + 1) % 3];
+        if (edges.has(`${from}/${to}`)) throw new Error(`Repeated edge on ${label}`);
+        if (edges.has(`${to}/${from}`)) pairs++;
+        edges.add(`${from}/${to}`);
+      }
+    }
+  });
+  expect(edges.size - 2 * pairs, 'unpaired edges').toBe(0);
+});
+
+test('the roof has a single exterior surface above both windshield corners', async () => {
+  const model = await readModel();
+  model.updateMatrixWorld(true);
+  const body = model.getObjectByName('body')!;
+  // A folded panel can still have paired edges but exposes two skins from above.
+  const ray = new THREE.Raycaster(new THREE.Vector3(), new THREE.Vector3(0, -1, 0), 0, 1.1);
+  for (const x of [-0.05, 0.01, 0.08]) {
+    for (const z of [-0.5, -0.49, 0.49, 0.5]) {
+      ray.ray.origin.set(x, 3, z);
+      const heights = ray.intersectObject(body).map((hit) => hit.point.y.toFixed(5));
+      expect(new Set(heights).size, `roof at ${x}, ${z}`).toBe(1);
+    }
+  }
+});
+
+test('the truck keeps its satin champagne paint, reflective mirrors and matte trim', async () => {
   const model = await readModel();
   const materials = new Set<THREE.MeshStandardMaterial>();
   model.traverse((node) => { if (node instanceof THREE.Mesh) materials.add(node.material); });
-  const paint = [...materials].find((material) => material.name === 'champagne-paint')!;
-  const color = paint.color.clone();
+  const paint = [...materials].find((material) => material.name === 'body-paint')!;
+  const mirror = [...materials].find((material) => material.name === 'mirror-glass')!;
+  expect(paint.color.getHex()).toBe(0xb8aa8d);
   createTruckModel(model, TRUCK);
+  expect(paint.color.getHex()).toBe(0xb8aa8d);
+  expect(paint.metalness).toBeGreaterThan(0);
+  expect(paint.roughness).toBeLessThan(1);
+  expect(mirror.metalness).toBeGreaterThan(paint.metalness);
+  expect(mirror.roughness).toBeLessThan(paint.roughness);
   for (const material of materials) {
-    expect(material.metalness, material.name).toBe(0);
-    expect(material.roughness, material.name).toBe(1);
+    if (material !== paint && material !== mirror) {
+      expect(material.metalness, material.name).toBe(0);
+      expect(material.roughness, material.name).toBe(1);
+    }
     expect(material.fog, material.name).toBe(true);
     if (material instanceof THREE.MeshPhysicalMaterial) expect(material.clearcoat).toBe(0);
   }
-  expect(paint.color.equals(color)).toBe(true);
   expect([...materials].some((material) => material.name === 'headlamp')).toBe(true);
+});
+
+test('both sides have black pillars, darker rear glass and black mirror housings', async () => {
+  const { body } = createTruckModel(await readModel(), TRUCK);
+  const ray = new THREE.Raycaster();
+  // Sample the outside of the assembled truck in the GLB's ground-relative coordinates.
+  function surface(origin: THREE.Vector3Tuple, direction: THREE.Vector3Tuple) {
+    ray.set(body.localToWorld(new THREE.Vector3(...origin)), new THREE.Vector3(...direction));
+    const hit = ray.intersectObject(body)[0];
+    return (hit.object as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>).material;
+  }
+  body.updateMatrixWorld(true);
+  for (const side of [-1, 1]) {
+    const panel = (x: number) => surface([x, 1.63, side * 2], [0, 0, -side]);
+    const trim = panel(-0.25);
+    expect(trim.name).toBe('black-trim');
+    expect(Math.max(...trim.color.toArray())).toBeLessThan(0.015);
+    expect(panel(-1.16)).toBe(trim);
+    const front = panel(0.14);
+    const rear = panel(-0.65);
+    expect(front.name).toBe('glass');
+    expect(rear.name).toBe('tinted-glass');
+    expect(panel(-1.5)).toBe(rear);
+    for (const channel of ['r', 'g', 'b'] as const) {
+      expect(rear.color[channel]).toBeLessThan(front.color[channel]);
+    }
+
+    // The truck faces +X. Only the rear-facing inset should be reflective.
+    for (const y of [1.415, 1.47, 1.52]) {
+      expect(surface([3, y, side * 0.95], [-1, 0, 0])).toBe(trim);
+      expect(surface([-3, y, side * 0.95], [1, 0, 0]).name).toBe('mirror-glass');
+    }
+    expect(surface([-3, 1.47, side * 1.024], [1, 0, 0])).toBe(trim);
+  }
 });
 
 test('GLB wheels match physics mounts, radius and outward orientation', async () => {
@@ -39,6 +134,7 @@ test('GLB wheels match physics mounts, radius and outward orientation', async ()
     expect(wheel.position.toArray()).toEqual([i < 2 ? TRUCK.wheelX : -TRUCK.wheelX, TRUCK.wheelY, i % 2 ? TRUCK.wheelZ : -TRUCK.wheelZ]);
     const bounds = new THREE.Box3().setFromObject(wheel);
     const size = bounds.getSize(new THREE.Vector3());
+    expect(bounds.getCenter(new THREE.Vector3()).distanceTo(wheel.position)).toBeLessThan(0.001);
     expect(size.x / 2).toBeCloseTo(TRUCK.wheelRadius, 2);
     expect(size.y / 2).toBeCloseTo(TRUCK.wheelRadius, 2);
     const outward = new THREE.Vector3(0, 0, -1).applyQuaternion(wheel.children[0].quaternion);
@@ -48,23 +144,34 @@ test('GLB wheels match physics mounts, radius and outward orientation', async ()
     wheel.scale.set(0.94, 0.94, 1);
     expect(wheel.children[0].quaternion.equals(orientation)).toBe(true);
   }
+  body.updateMatrixWorld(true);
+  const spare = new THREE.Box3().setFromObject(body.getObjectByName('spare')!).getSize(new THREE.Vector3());
+  expect(spare.y).toBeCloseTo(spare.z, 3);
   expect(new THREE.Box3().setFromObject(body).getSize(new THREE.Vector3()).x).toBeLessThan(5.2);
 });
 
-test('imported arches clear the tyre crown at full suspension compression', async () => {
-  const { body } = createTruckModel(await readModel(), TRUCK);
+test('imported arches clear the tyres at full compression, including both steering locks', async () => {
+  const { body, wheels } = createTruckModel(await readModel(), TRUCK);
   body.updateMatrixWorld(true);
   const wheelY = TRUCK.wheelY - (TRUCK.suspensionRest - TRUCK.suspensionTravel);
   const ray = new THREE.Raycaster();
-  for (const axle of [-TRUCK.wheelX, TRUCK.wheelX]) {
-    for (const side of [-1, 1]) {
+  const up = new THREE.Vector3(0, 1, 0);
+  for (const wheel of wheels) {
+    const center = wheel.position.clone().setY(wheelY);
+    const halfWidth = new THREE.Box3().setFromObject(wheel).getSize(new THREE.Vector3()).z / 2;
+    // The inside shoulder passes closest to the liner partway through a turn.
+    for (const turn of center.x > 0 ? [-1, -0.5, 0, 0.5, 1] : [0]) {
+      const steer = turn * TRUCK.maxSteer;
+      const inward = new THREE.Vector3(0, 0, -Math.sign(center.z)).applyAxisAngle(up, steer);
+      // Check the whole opening head-on. When steering, follow the width of the tyre.
+      const outside = steer === 0 ? 2 - Math.abs(center.z) : halfWidth;
+      ray.far = outside + halfWidth;
       for (let i = 0; i <= 24; i++) {
         const angle = Math.PI * i / 24;
-        const x = axle + TRUCK.wheelRadius * Math.cos(angle);
-        const y = wheelY + TRUCK.wheelRadius * Math.sin(angle);
-        ray.set(new THREE.Vector3(x, y, side * 2), new THREE.Vector3(0, 0, -side));
-        ray.far = 2 - (TRUCK.wheelZ - 0.12);
-        expect(ray.intersectObject(body, true), `axle ${axle}, side ${side}, angle ${angle}`).toHaveLength(0);
+        const crown = new THREE.Vector3(Math.cos(angle), Math.sin(angle), 0)
+          .multiplyScalar(TRUCK.wheelRadius).applyAxisAngle(up, steer).add(center);
+        ray.set(crown.addScaledVector(inward, -outside), inward);
+        expect(ray.intersectObject(body, true), `${wheel.name}, steer ${steer}, angle ${angle}`).toHaveLength(0);
       }
     }
   }
