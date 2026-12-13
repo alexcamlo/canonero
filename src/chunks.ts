@@ -1,6 +1,7 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
-import { rippleGLSL, sandGLSL, sandLighting, type SandMaps } from './sand';
+import { stoneGLSL, type GroundMaps } from './rocks';
+import { rippleGLSL, sandGLSL, sandLighting } from './sand';
 import { softness } from './terrain';
 import type { Landscape } from './landscape';
 
@@ -41,7 +42,7 @@ export function chunkHeights(height: Height, cx: number, cz: number, cells = CHU
   return heights;
 }
 
-export function createChunks(world: RAPIER.World, scene: THREE.Scene, landscape: Landscape, sand: SandMaps) {
+export function createChunks(world: RAPIER.World, scene: THREE.Scene, landscape: Landscape, sand: GroundMaps) {
   const { height, groundColor } = landscape;
   const air = { value: new THREE.Vector2() };
   const material = createSandMaterial(sand, air);
@@ -159,7 +160,7 @@ export function createChunks(world: RAPIER.World, scene: THREE.Scene, landscape:
 }
 
 // Sand: rough PBR, with wind ripples (crests across the +x wind) shaded in near the camera and broad tone drift.
-function createSandMaterial(sand: SandMaps, air: { value: THREE.Vector2 }) {
+function createSandMaterial(sand: GroundMaps, air: { value: THREE.Vector2 }) {
   const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92 });
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, sand, { air });
@@ -171,6 +172,8 @@ function createSandMaterial(sand: SandMaps, air: { value: THREE.Vector2 }) {
       varying vec3 vWorld;
       varying vec4 vSurface;
       uniform vec2 air;
+      uniform vec3 rockGrid;
+      uniform sampler2D rockShade;
       float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
       float vnoise(vec2 p) {
         vec2 i = floor(p), f = fract(p);
@@ -178,6 +181,7 @@ function createSandMaterial(sand: SandMaps, air: { value: THREE.Vector2 }) {
         return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
       }
       ${sandGLSL}
+      ${stoneGLSL}
       ${rippleGLSL}
       float crust(vec2 p) {
         vec2 cell = floor(p);
@@ -205,11 +209,6 @@ function createSandMaterial(sand: SandMaps, air: { value: THREE.Vector2 }) {
         float drift = vnoise(st * vec2(.39, .061) + 2.8 * stain) - 0.5;
         diffuseColor.rgb *= mix(vec3(1.), vec3(1. + coarse * (scan.z - 1.) + 0.055 * drift) +
           vec3(0.068, 0.152, 0.225) * stain, cover);
-        float rockHeight = vWorld.y + vnoise(st * 0.063) * 1.8 + vnoise(st * 0.39) * 0.29;
-        float strata = vnoise(vec2(rockHeight * 1.3, st.x * 0.028));
-        float veins = smoothstep(0.66, 0.98, sin(rockHeight * 5.3 + vnoise(st * 0.14)));
-        float erosion = vnoise(st * vec2(0.78, 0.85) + vWorld.y * 0.33) - 0.5;
-        diffuseColor.rgb *= 1.0 + cliff * (0.29 * (strata - 0.5) - 0.16 * veins + 0.29 * erosion);
         diffuseColor.rgb *= 1.0 + vSurface.y * (0.29 * (grit - 0.5) - 0.17 * smoothstep(0.74, 0.95, grit));
         float seam = 0.0;
         if (vSurface.x > 0.02) {
@@ -218,6 +217,9 @@ function createSandMaterial(sand: SandMaps, air: { value: THREE.Vector2 }) {
           diffuseColor.rgb *= 1.0 - vSurface.x * (0.22 * seam - 0.055 * (grit - 0.5));
         }`)
       .replace('#include <opaque_fragment>', `
+        vec2 uv = (vWorld.xz - rockGrid.xy) * rockGrid.z;
+        float contact = texture2D(rockShade, uv + .5).r;
+        outgoingLight *= 1. - .82 * contact * (1. - smoothstep(.34, .44, max(abs(uv.x), abs(uv.y))));
         // A grazing-angle mirage confined to hot salt pans, without a screen pass.
         float distanceXZ = length(cameraPosition.xz - vWorld.xz);
         float grazing = 1.0 - smoothstep(0.014, 0.078, abs(cameraPosition.y - vWorld.y) / max(distanceXZ, 1.0));
@@ -229,7 +231,21 @@ function createSandMaterial(sand: SandMaps, air: { value: THREE.Vector2 }) {
         #include <normal_fragment_maps>
         vec3 up = (vec4(normal, 0.0) * viewMatrix).xyz; // world-space normal
         vec2 relief = cover * coarse * scan.xy - sandRipples(st, up.y, cover);
-        up = normalize(up + vec3(relief.x, 0., relief.y) + cliff * vec3(erosion * 0.36, 0.16 * veins, (grit - 0.5) * 0.22));
+        if (cliff > 0.) {
+          // Break up the exposed sandstone in all directions. Use larger
+          // fractures on the cliff and retain metre-scale grain up close.
+          vec2 face = st + vWorld.y * vec2(.37, -.61);
+          float wear = vnoise(face * .086) - .5;
+          float oxide = vnoise(face * .24 + wear) - .5;
+          vec3 p = vWorld * .083 + vec3(wear, oxide, -wear) * .28;
+          vec4 stone = stoneSample(p, up);
+          float detail = 1. - smoothstep(16., 65., length(cameraPosition - vWorld));
+          if (detail > 0.) stone += stoneSample(vWorld / 2.4, up) * (.58 * detail);
+          vec3 tint = vec3(.91 + .82 * stone.w + .35 * wear) + oxide * vec3(.12, .29, .38);
+          diffuseColor.rgb *= mix(vec3(1.), max(vec3(.24), tint), cliff);
+          up += cliff * (.88 * stone.xyz + vec3(oxide, wear, -oxide) * .25);
+        }
+        up = normalize(up + vec3(relief.x, 0., relief.y));
         up = normalize(up + vec3(seam * 0.083, 0.0, seam * -0.024));
         normal = normalize((viewMatrix * vec4(up, 0.0)).xyz);`);
   };

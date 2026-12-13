@@ -415,8 +415,12 @@ test('boards physically support the rear axle, release a bogged 4×4 and stay be
         world.step();
       }
     }
+    expect(truck.state().boardState).toBe('unsupported');
+    expect(truck.deploy()).toMatch(/Firm ground/);
     drive(150, 0);
+    expect(truck.state().boardState).toBe('ready');
     expect(truck.deploy()).toMatch(/under rear/);
+    expect(truck.state().boardState).toBe('placed');
     const origin = truck.body.translation().x;
     expect(truck.boards).toHaveLength(2);
     const board = truck.boards[0].x;
@@ -428,6 +432,7 @@ test('boards physically support the rear axle, release a bogged 4×4 and stay be
     drive(270, 0.88);
     expect(truck.body.translation().x).toBeGreaterThan(origin + 5);
     expect(truck.boards).toHaveLength(0);
+    expect(truck.state().boardState).toBe('moving');
     expect(truck.deploy()).toMatch(/Stop/);
     expect(truck.motion.reversing).toBe(false);
     drive(1, 0, 1);

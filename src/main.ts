@@ -10,6 +10,7 @@ import { createJournal, latestSeed, loadJourney, saveJourney } from './journey';
 import { createHud } from './hud';
 import { readInput, releaseInput } from './input';
 import { createRadio } from './radio';
+import { loadRocks } from './rocks';
 import { createScene } from './scene';
 import { createSand, loadSand } from './sand';
 import { createLandscape, LAND } from './landscape';
@@ -25,8 +26,8 @@ import { createTruck } from './truck';
 const STEP = 1 / 60;
 
 await RAPIER.init();
-const [{ scene: model }, scans] = await Promise.all([
-  new GLTFLoader().loadAsync(new URL('models/prado-j90.glb', document.baseURI).href), loadSand(),
+const [{ scene: model }, scans, rocks] = await Promise.all([
+  new GLTFLoader().loadAsync(new URL('models/prado-j90.glb', document.baseURI).href), loadSand(), loadRocks(),
 ]).catch((error) => {
   document.body.textContent = 'Could not load the truck model. Reload to try again.';
   throw error;
@@ -41,7 +42,8 @@ const { renderer, scene, camera, update, time, sunDirection } = createScene(save
 const { height, softness, spawn } = landscape;
 const sand = createSand(scans, height);
 const start = saved ? new THREE.Vector3().fromArray(saved.truck.position) : new THREE.Vector3(spawn.x, height(spawn.x, spawn.z) + 1.5, spawn.z);
-const chunks = createChunks(world, scene, landscape, sand.uniforms);
+const ground = { ...sand.uniforms, ...rocks.maps };
+const chunks = createChunks(world, scene, landscape, ground);
 chunks.update(start, Infinity);
 
 const truck = createTruck(world, scene, start, softness, model, saved?.truck);
@@ -59,12 +61,11 @@ const details = detailTruck(truck, scene);
 const mirrors = createMirrors(truck, scene, renderer);
 const rig = createCameraRig(camera, truck, height, saved?.view);
 const weather = createWeather(seed, saved?.elapsed);
-const scenery = createScenery(seed, world, scene, landscape, spawn);
+const scenery = createScenery(seed, world, scene, landscape, spawn, rocks, ground);
 const dust = createDust(scene, truck, landscape, sunDirection, sand.uniforms);
 const tracks = createTracks(scene, truck, landscape, sand.uniforms);
 if (saved) tracks.restore(saved.tracks);
 const journal = createJournal(saved?.journal);
-const hud = createHud();
 createTouchControls();
 const sound = createSound();
 const radio = createRadio();
@@ -78,6 +79,7 @@ const ui = createExpedition({
     truck.reset(spot.x, spot.z, height(spot.x, spot.z));
   },
 });
+const hud = createHud(ui.useBoards);
 if (saved) ui.notify('Drive resumed · ' + LAND[landscape.region(start.x, start.z)]);
 else ui.notify(matchMedia('(pointer: coarse)').matches ? 'Drag to drive · pause for photos and recovery' : 'WASD to drive · M map · P photo · Esc controls');
 

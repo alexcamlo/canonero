@@ -43,6 +43,7 @@ export const TRUCK = {
 const T = TRUCK;
 
 export type Board = { x: number; y: number; z: number; yaw: number; slope: number };
+export type BoardState = 'moving' | 'unsupported' | 'ready' | 'placed';
 export type TruckSave = {
   position: number[]; rotation: number[]; velocity: number[]; angular: number[];
   sinkage: number[]; dirt: number; gear: number; steer: number; ruts: Rut[]; boards: Board[];
@@ -165,20 +166,26 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
     return fwd.set(1, 0, 0).applyQuaternion(rot.set(q.x, q.y, q.z, q.w));
   };
 
-  function deploy() {
+  function placement(): BoardState {
     const velocity = body.linvel();
-    if (Math.hypot(velocity.x, velocity.z) > 1.2) return 'Stop to place recovery boards';
+    if (Math.hypot(velocity.x, velocity.z) > 1.2) return 'moving';
+    return tyres[2].load && tyres[3].load ? 'ready' : 'unsupported';
+  }
+
+  function deploy() {
+    const status = placement();
+    if (status === 'moving') return 'Stop first. Still sliding? Choose Firm ground in Pause.';
     if (boards.length) {
       boards.length = 0;
       return 'Recovery boards stowed';
     }
-    if (!tyres[2].load || !tyres[3].load) return 'Both rear tyres need ground contact';
+    if (status === 'unsupported') return 'Both rear tyres need ground contact. Try Pause → Firm ground.';
     for (const t of tyres.slice(2)) {
       const { x, y, z } = t.point;
       const yaw = Math.atan2(-t.direction.z, t.direction.x);
       boards.push({ x, y, z, yaw, slope: Math.asin(t.direction.y) });
     }
-    return 'Boards under rear tyres · ease forward or reverse';
+    return 'Boards under rear tyres';
   }
 
   function onBoard(x: number, z: number) {
@@ -356,5 +363,7 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
   }
 
   return { body, vehicle, mesh, visualBody, sprung, wheels, motion, tyres, boards, deploy, snapshot,
-    update, render, flip, reset, headlights, state: () => ({ gear, rpm, sinkage: [...sinkage] }) };
+    update, render, flip, reset, headlights, state: () => ({
+      gear, rpm, sinkage: [...sinkage], boardState: boards.length ? 'placed' as const : placement(),
+    }) };
 }

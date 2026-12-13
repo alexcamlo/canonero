@@ -3,26 +3,26 @@ import { createSunlight } from './sunlight';
 import type { Landscape } from './landscape';
 import type { createTruck } from './truck';
 
+export async function loadScan(name: string, neutral: number[]) {
+  const url = new URL('textures/' + name + '_1k.jpg', document.baseURI);
+  let texture: THREE.Texture;
+  try {
+    texture = await new THREE.TextureLoader().loadAsync(url.href);
+    texture.anisotropy = 4;
+  } catch {
+    // A missing texture must not prevent a saved drive from starting.
+    texture = new THREE.DataTexture(new Uint8Array(neutral), 1, 1);
+    texture.needsUpdate = true;
+  }
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  return { value: texture };
+}
+
 // The two scans cover the same 1.8 m patch. The colour map is sampled as
 // relative mineral variation so the seeded palette still sets the hue.
 export async function loadSand() {
-  const loader = new THREE.TextureLoader();
-  async function map(name: string, neutral: number[]) {
-    const url = new URL('textures/dense_sand_' + name + '_1k.jpg', document.baseURI);
-    let texture: THREE.Texture;
-    try {
-      texture = await loader.loadAsync(url.href);
-      texture.anisotropy = 4;
-    } catch {
-      // A missing texture must not prevent a saved drive from starting.
-      texture = new THREE.DataTexture(new Uint8Array(neutral), 1, 1);
-      texture.needsUpdate = true;
-    }
-    texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
-    return { value: texture };
-  }
   const [minerals, grains] = await Promise.all([
-    map('diff', [147, 128, 99, 255]), map('nor_gl', [128, 126, 255, 255]),
+    loadScan('dense_sand_diff', [147, 128, 99, 255]), loadScan('dense_sand_nor_gl', [128, 126, 255, 255]),
   ]);
   return { minerals, grains };
 }

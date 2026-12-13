@@ -10,12 +10,10 @@
       canvas { display: block; }
       #hud, #hud-warning, #radio-track { position: fixed; font: 600 14px/1 system-ui, sans-serif; letter-spacing: 0.08em; color: #fff4e0; text-shadow: 0 1px 6px rgba(80, 40, 10, 0.5); pointer-events: none; transition: opacity 1s; }
       #hud { top: 16px; left: 16px; display: flex; gap: 20px; }
-      #hud-warning { top: 16px; right: 16px; opacity: 0; }
       body { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
       #radio-track { top: calc(92px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); max-width: calc(100% - 24px); line-height: 1.4; text-align: right; opacity: 0; }
       @media (max-width: 600px) {
         body:has(#touch) #hud { top: calc(64px + env(safe-area-inset-top)); }
-        body:has(#touch) #hud-warning { top: calc(92px + env(safe-area-inset-top)); }
         #radio-track { top: calc(120px + env(safe-area-inset-top)); }
       }
       @media (prefers-reduced-motion: reduce) { #radio-track { transition: none; } }
@@ -36,7 +34,7 @@
       <div class="tools">
         <button id="open-map"><svg viewBox="0 0 24 24"><path d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16m6-14v16"/></svg>Trail map <kbd>M</kbd></button>
         <button id="open-photo"><svg viewBox="0 0 24 24"><path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/></svg>Photo <kbd>P</kbd></button>
-        <button id="boards"><svg viewBox="0 0 24 24"><path d="M3 7h18v10H3zM7 10v4m5-4v4m5-4v4"/></svg><span>Boards</span><kbd>B</kbd></button>
+        <button id="boards"><svg viewBox="0 0 24 24"><path d="M3 7h18v10H3zM7 10v4m5-4v4m5-4v4"/></svg><span>Place boards</span><kbd>B</kbd></button>
         <button id="reset"><svg viewBox="0 0 24 24"><path d="M3 17 10 6l4 6 2-3 5 8zM3 20h18"/></svg>Firm ground <kbd>T</kbd></button>
       </div>
       <div class="levels">
@@ -46,7 +44,8 @@
       <details>
         <summary>Driving controls</summary>
         <p>Steer with A / D. Hold W for power or tap to ease forward. S brakes, then reverses. Arrow keys and IJKL also work.</p>
-        <p>V changes view. F rights the truck. R toggles radio and N skips a track. On soft sand, rock gently back and forth or stop and use the boards.</p>
+        <p>Stuck in sand? Stop and tap Place boards or press B. The boards slide under the rear tyres. Drag gently up to drive or down to reverse. If you keep sliding, choose Firm ground.</p>
+        <p>V changes view. F rights the truck. R toggles radio and N skips a track.</p>
         <p>On touchscreens, drag anywhere to drive. On a controller use the left stick and triggers, View for cameras, X for boards, B to flip, Y for map, A for photos and Start to pause.</p>
         <p>Use the D-pad to move through the menu or choose a destination on the map. A selects and B returns to driving.</p>
       </details>

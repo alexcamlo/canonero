@@ -4,6 +4,7 @@ import { createNoise2D } from 'simplex-noise';
 import { groundAt } from './chunks';
 import { acacia, camel, camp, palm, reeds, wreck } from './landmarkModels';
 import { SPRING_RADIUS, type Landscape, type Position } from './landscape';
+import { rockMaterial, type GroundMaps, type RockKit } from './rocks';
 import { createSurvey, distance, type Site } from './sites';
 import { prng } from './terrain';
 import type { Wind } from './weather';
@@ -204,30 +205,66 @@ function addSite(world: RAPIER.World, scene: THREE.Scene, land: Landscape, seed:
   };
 }
 
-function rockField(seed: string, world: RAPIER.World, scene: THREE.Scene, land: Landscape) {
-  const shape = new THREE.DodecahedronGeometry(1, 0);
-  const material = new THREE.MeshStandardMaterial({ roughness: 0.95, flatShading: true });
-  material.onBeforeCompile = (shader) => {
-    shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', `
-      #include <begin_vertex>
-      // Only the shallow gravel chips are under 5 cm in vertical radius.
-      if (length(instanceMatrix[1].xyz) < 0.05) {
-        transformed *= 1. - smoothstep(22., 58., distance(cameraPosition, instanceMatrix[3].xyz));
-      }`);
-  };
-  const rocks = new THREE.InstancedMesh(shape, material, 4800);
-  rocks.receiveShadow = rocks.castShadow = true;
-  rocks.count = 0;
-  scene.add(rocks);
-  type Stone = { matrix: THREE.Matrix4; color: THREE.Color; gravel?: boolean };
+function rockField(seed: string, world: RAPIER.World, scene: THREE.Scene, land: Landscape, { shapes, contacts }: RockKit, maps: GroundMaps) {
+  const material = rockMaterial(maps, shapes[0].near.hasAttribute('color'));
+  const perCell = 52, fragments = 32, obstacleRadius = 0.48;
+  // 81 cells in the streaming disc. Cycle through shapes within each cell
+  // so even the densest possible field fits, without drawing new random numbers.
+  function batch(geometry: THREE.BufferGeometry) {
+    const mesh = new THREE.InstancedMesh(geometry, material, 81 * Math.ceil((perCell + fragments) / shapes.length));
+    mesh.receiveShadow = mesh.castShadow = true;
+    mesh.count = 0;
+    scene.add(mesh);
+    return mesh;
+  }
+  const near = shapes.map((shape) => batch(shape.near));
+  const far = shapes.map((shape) => batch(shape.far));
+  const batches = [...near, ...far];
+  type Stone = { matrix: THREE.Matrix4; color: THREE.Color; radius: number; base?: Position & { normal: THREE.Vector3 } };
   const cells = new Map<string, { stones: Stone[]; colliders: RAPIER.Collider[] }>();
   const dummy = new THREE.Object3D();
+  const normal = new THREE.Vector3();
+  const sandstone = new THREE.Color(0xc16e46);
+
+  function alignToBank(tilt: number) {
+    dummy.rotation.set(0, Math.atan2(normal.x, normal.z), 0);
+    dummy.rotateX(Math.acos(normal.y) * tilt);
+  }
+
+  // Small broken pieces soften the join with the ground. Keep them on
+  // their own stream so adding detail never moves a collision obstacle.
+  function addFragments(stones: Stone[], id: string) {
+    const chips = prng(seed + '/chips/' + id);
+    const boulders = stones.filter((s) => s.radius > obstacleRadius);
+    const budget = Math.floor(fragments / Math.max(1, boulders.length));
+    for (const { base, radius, color } of boulders) {
+      if (!base) continue;
+      const bank = base.normal.y < 0.6;
+      const count = Math.min(budget, bank ? 3 : 3 + Math.floor(chips() * 5));
+      // Fractures follow the ledge on a steep face. Loose chips scatter on flatter ground.
+      const angle = bank ? Math.atan2(-base.normal.x, base.normal.z) + (chips() < 0.5 ? Math.PI : 0) : chips() * 6.28;
+      for (let n = 0; n < count; n++) {
+        const a = angle + (chips() - 0.5) * (bank ? 0.46 : 4.7);
+        const d = radius * (bank ? 0.77 + 0.31 * n : 0.85 + 0.91 * chips() ** 2);
+        const x = base.x + d * Math.cos(a), z = base.z + d * Math.sin(a);
+        const r = bank ? Math.min(0.46, radius * (0.51 - n * 0.09)) : 0.04 + Math.min(0.32, radius * 0.37) * chips() ** 2;
+        dummy.position.set(x, groundAt(land.height, x, z, normal) - 0.17 * r, z);
+        dummy.scale.set(1.14 * r, 0.61 * r, 0.85 * r);
+        if (bank) alignToBank(1);
+        else dummy.rotation.set(0.46 * chips(), a, 0.29 * chips());
+        dummy.updateMatrix();
+        stones.push({ matrix: dummy.matrix.clone(), color: color.clone().multiplyScalar(0.77 + chips() * 0.44),
+          radius: r, base: { x, z, normal: normal.clone() } });
+      }
+    }
+  }
+
   const size = 58;
   let lastX = Infinity, lastZ = Infinity;
   return (center: Position) => {
     const a = Math.round(center.x / size), b = Math.round(center.z / size);
-    if (a === lastX && b === lastZ) return;
-    lastX = a; lastZ = b;
+    if ((lastX - center.x) ** 2 + (lastZ - center.z) ** 2 < 6 ** 2) return;
+    lastX = center.x; lastZ = center.z;
     const active = new Set<string>();
     for (let i = a - 5; i <= a + 5; i++) for (let j = b - 5; j <= b + 5; j++) {
       if ((i - a) ** 2 + (j - b) ** 2 > 25) continue;
@@ -237,26 +274,37 @@ function rockField(seed: string, world: RAPIER.World, scene: THREE.Scene, land: 
       const rng = prng(seed + '/stone/' + id);
       const chunk = { stones: [] as Stone[], colliders: [] as RAPIER.Collider[] };
       cells.set(id, chunk);
-      for (let k = 0; k < 52; k++) {
+      for (let k = 0; k < perCell; k++) {
         const x = size * (i + rng() - 0.5), z = size * (j + rng() - 0.5);
         const { kind, weight, wall, dx, dz } = land.sample(x, z);
         const density = kind === 3 ? weight : kind === 1 ? weight * (0.25 + 0.62 * wall) : 0;
         if (rng() > density || (kind === 3 && Math.hypot(dx / 1.5, dz) < 8)) continue;
         const r = 0.067 + Math.pow(rng(), 4.9) * (1.07 + 2.5 * wall);
-        const y = land.height(x, z);
-        dummy.position.set(x, y - 0.14 * r, z);
-        dummy.scale.set(1.13 * r, r * 0.76, r);
+        const y = groundAt(land.height, x, z, normal);
+        const steep = 1 - THREE.MathUtils.smoothstep(normal.y, 0.36, 0.84);
+        // Keep the exposed face at roughly the height of its collision sphere.
+        dummy.position.set(x, y - 0.24 * r, z).addScaledVector(normal, -0.1 * steep * r);
+        dummy.scale.set((1.05 + 0.22 * steep) * r, r * (0.74 + 0.26 * steep), r);
         dummy.rotation.set(0.26 * rng(), rng() * 6.28, rng() * 0.6);
+        if (steep > 0.5) alignToBank(0.89);
         dummy.updateMatrix();
-        chunk.stones.push({ matrix: dummy.matrix.clone(), color: new THREE.Color(kind === 1 ? 0xad6940 : 0x88664d).multiplyScalar(0.52 + rng() * 0.92) });
-        if (r > 0.48) chunk.colliders.push(world.createCollider(RAPIER.ColliderDesc.ball(r * 0.89).setTranslation(x, y - 0.34 * r, z)));
+        const color = new THREE.Color(kind === 1 ? 0xb17a55 : 0x8e7056).multiplyScalar(0.62 + rng() * 0.83);
+        if (steep > 0.5 && r <= obstacleRadius) continue;
+        color.lerp(sandstone, steep);
+        chunk.stones.push({ matrix: dummy.matrix.clone(), color, radius: r, base: { x, z, normal: normal.clone() } });
+        if (r > obstacleRadius) {
+          const obstacle = RAPIER.ColliderDesc.ball(r * 0.89).setTranslation(x, land.height(x, z) - 0.34 * r, z);
+          chunk.colliders.push(world.createCollider(obstacle));
+        }
       }
+      const parents = chunk.stones.length;
+      addFragments(chunk.stones, id);
       // Wind exposes small pockets of gravel on packed sand. Use spare
       // instances and a separate seed so the driveable obstacles stay put.
       const gravel = prng(seed + '/gravel/' + id);
       const x0 = size * (i + gravel() - 0.5), z0 = size * (j + gravel() - 0.5);
       if (land.sandCover(x0, z0) < 0.98 || land.softness(x0, z0) > 0.09) continue;
-      const count = Math.min(52 - chunk.stones.length, 9 + Math.floor(16 * gravel()));
+      const count = Math.min(perCell - parents, 9 + Math.floor(16 * gravel()));
       for (let k = 0; k < count; k++) {
         const x = x0 + (gravel() - 0.5) * 9 * gravel(), z = z0 + (gravel() - 0.5) * 4.5;
         if (land.sandCover(x, z) < 0.98 || land.softness(x, z) > 0.15) continue;
@@ -266,34 +314,43 @@ function rockField(seed: string, world: RAPIER.World, scene: THREE.Scene, land: 
         dummy.rotation.set(0.35 * gravel(), gravel() * 6.28, 0.24 * gravel());
         dummy.updateMatrix();
         const color = new THREE.Color(0xb68b60).multiplyScalar(0.37 + 0.85 * gravel());
-        chunk.stones.push({ matrix: dummy.matrix.clone(), color, gravel: true });
+        chunk.stones.push({ matrix: dummy.matrix.clone(), color, radius: r });
       }
     }
-    rocks.count = 0;
+    contacts.clear(center.x, center.z);
+    for (const mesh of batches) mesh.count = 0;
     for (const [id, chunk] of cells) {
       if (!active.has(id)) {
         for (const c of chunk.colliders) world.removeCollider(c, false);
         cells.delete(id);
         continue;
       }
-      for (const s of chunk.stones) {
-        // Skip distant chips, leaving room for the camera to cross the current cell.
-        const m = s.matrix.elements;
-        if (s.gravel && (m[12] - a * size) ** 2 + (m[14] - b * size) ** 2 > (2 * size) ** 2) continue;
-        rocks.setMatrixAt(rocks.count, s.matrix);
-        rocks.setColorAt(rocks.count++, s.color);
+      for (let i = 0; i < chunk.stones.length; i++) {
+        const { matrix, color, radius, base } = chunk.stones[i];
+        const m = matrix.elements;
+        const d2 = (m[12] - center.x) ** 2 + (m[14] - center.z) ** 2;
+        if (radius <= obstacleRadius && d2 > (58 + 320 * radius) ** 2) continue;
+        if (base) contacts.stamp(base.x, base.z, radius, base.normal);
+        const level = d2 < Math.min(88, 10 + 35 * radius) ** 2 ? near : far;
+        const mesh = level[i % shapes.length];
+        mesh.setMatrixAt(mesh.count, matrix);
+        mesh.setColorAt(mesh.count++, color);
       }
     }
-    rocks.instanceMatrix.needsUpdate = true;
-    if (rocks.instanceColor) rocks.instanceColor.needsUpdate = true;
-    rocks.computeBoundingSphere();
+    for (const mesh of batches) {
+      mesh.visible = mesh.count > 0;
+      if (!mesh.visible) continue;
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.instanceColor!.needsUpdate = true;
+      mesh.computeBoundingSphere();
+    }
   };
 }
 
-export function createScenery(seed: string, world: RAPIER.World, scene: THREE.Scene, land: Landscape, origin: Position) {
+export function createScenery(seed: string, world: RAPIER.World, scene: THREE.Scene, land: Landscape, origin: Position, kit: RockKit, maps: GroundMaps) {
   const survey = createSurvey(seed, land, origin);
   const horizon = mountains(seed, scene);
-  const rocks = rockField(seed, world, scene, land);
+  const rocks = rockField(seed, world, scene, land, kit, maps);
   const anchor = { x: Infinity, z: Infinity };
   let local: Site[] = [];
   const models = new Map<string, ReturnType<typeof addSite>>();

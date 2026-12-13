@@ -65,7 +65,7 @@ export function createExpedition({ land, seed, journal, rig, truck, save, reset,
     if (next === 'menu') {
       el('drive-info').textContent = 'Paused · ' + region;
       el('save-status').textContent = save() ? 'Saved on this device' : 'Device storage unavailable';
-      el('boards').querySelector('span')!.textContent = truck.boards.length ? 'Stow boards' : 'Boards';
+      el('boards').querySelector('span')!.textContent = truck.boards.length ? 'Stow boards' : 'Place boards';
     }
     if (next === 'photo') {
       rig.framePhoto();
@@ -129,7 +129,12 @@ export function createExpedition({ land, seed, journal, rig, truck, save, reset,
   for (const panel of Object.values(panels)) panel.addEventListener('cancel', (e) => { e.preventDefault(); close(); });
   click('open-map', () => show('map'));
   click('open-photo', () => show('photo'));
-  click('boards', () => { const result = truck.deploy(); close(); notify(result); });
+  function useBoards() {
+    const result = truck.deploy();
+    if (mode === 'menu') close();
+    notify(result);
+  }
+  click('boards', useBoards);
   click('reset', () => { reset(); close(); notify('Moved to firmer ground'); });
   click('new-drive', () => {
     if (!save()) {
@@ -191,7 +196,7 @@ export function createExpedition({ land, seed, journal, rig, truck, save, reset,
     } else if (mode === 'menu' && e.code === 'KeyB') el('boards').click();
     else if (mode === 'menu' && e.code === 'KeyT') el('reset').click();
     else if (mode === 'drive') {
-      if (e.code === 'KeyB') notify(truck.deploy());
+      if (e.code === 'KeyB') useBoards();
       if (e.code === 'KeyV') notify(rig.cycle() + ' view');
       if (e.code === 'KeyF') truck.flip();
       if (e.code === 'KeyT') { reset(); notify('Moved to firmer ground'); }
@@ -253,7 +258,7 @@ export function createExpedition({ land, seed, journal, rig, truck, save, reset,
     }
     if (index === 0) show('photo');
     if (index === 1) truck.flip();
-    if (index === 2) notify(truck.deploy());
+    if (index === 2) useBoards();
     if (index === 8) notify(rig.cycle() + ' view');
   }
 
@@ -279,5 +284,5 @@ export function createExpedition({ land, seed, journal, rig, truck, save, reset,
       if (Math.abs(zoom) > 0.05) atlas.adjust(Math.exp(zoom * dt));
     }
   }
-  return { notify, navigate, controller, afterRender, mode: () => mode };
+  return { notify, navigate, controller, afterRender, useBoards, mode: () => mode };
 }
