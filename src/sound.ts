@@ -1,36 +1,56 @@
 import type { createTruck } from './truck';
 import type { Wind } from './weather';
+import { GEARBOX } from './gearbox';
 import { prng } from './terrain';
 
 type Motion = ReturnType<typeof createTruck>['motion'];
 const clamp = (x: number) => Math.max(0, Math.min(1, x));
 
-export function engineSpeed(motion: Motion, rpm: number, gear: number) {
+// Normalized to the 4,200 rpm scale on the cabin tachometer.
+const idleRpm = 750;
+const idle = idleRpm / 4200;
+
+export function engineSpeed(motion: Pick<Motion, 'speed' | 'throttle' | 'spin'>, rpm: number, gear: number) {
   // The torque converter raises idle under load. Keep the rev drop between
   // ratios smaller than a full return to idle, and let slipping tyres flare.
-  const cruising = Math.abs(motion.speed) * (gear === 1 ? 0.055 : 0.027);
-  return clamp(0.2 + cruising + Math.max(0, rpm - 0.2) * 0.22 + 0.108 * motion.throttle + motion.spin * 0.34);
+  const cruising = Math.abs(motion.speed) * (gear === 1 ? 0.04 : 0.019);
+  return clamp(idle + cruising + Math.max(0, rpm - GEARBOX.idleRpm) * 0.18 + 0.1 * motion.throttle + motion.spin * 0.25);
 }
 
-// Four cylinders, four strokes: 28 firing pulses per second at 840 rpm.
-// Synthesize both the exhaust resonance and short injector transients locally.
-function engineBuffer(ctx: AudioContext) {
-  const b = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
-  const channel = b.getChannelData(0);
+// A four-stroke inline four fires twice per revolution. An even number of
+// revolutions brings the firing order back around at the loop point.
+export function dieselLoop(sampleRate: number) {
+  const duration = 4;
+  const firings = idleRpm / 30 * duration;
+  const exhaust = new Float32Array(sampleRate * duration);
+  const clatter = new Float32Array(exhaust.length);
   const noise = prng('diesel');
-  const tau = Math.PI * 2;
-  for (let cylinder = 0; cylinder < 56; cylinder++) {
-    const start = Math.round((cylinder / 28 + noise() * 0.00052) * ctx.sampleRate);
-    const strength = [0.94, 0.84, 1, 0.88][cylinder % 4] * (0.92 + 0.08 * noise());
-    for (let i = 0; i < 0.105 * ctx.sampleRate; i++) {
-      const t = i / ctx.sampleRate;
-      const thud = Math.sin(tau * (63 * t + 0.16 * (1 - Math.exp(-55 * t)))) * Math.exp(-28 * t);
-      const ring = 0.41 * Math.sin(tau * 117 * t) * Math.exp(-45 * t) + 0.16 * Math.sin(tau * 229 * t) * Math.exp(-67 * t);
-      const tap = (noise() - 0.5) * (0.43 * Math.exp(-425 * t) + 0.112 * Math.exp(-56 * t));
-      channel[(start + i) % channel.length] += strength * (thud + ring + tap) * 0.62;
+  const cylinders = [1, 0.65, 0.91, 0.74];
+  const strokes = Array.from({ length: firings }, (_, n) => {
+    const timing = n + 0.053 * Math.sin(n * Math.PI / 10) + 0.068 * (noise() - 0.5);
+    const start = Math.round(timing * exhaust.length / firings);
+    const strength = cylinders[n % cylinders.length] * (0.88 + 0.24 * noise());
+    return { start, strength };
+  });
+
+  // Compute the shape once for all cylinders on the first user gesture.
+  for (let i = 0; i < 0.06 * sampleRate; i++) {
+    const t = i / sampleRate;
+    // Short blowdown, then a smaller reflected pressure wave in the pipe.
+    const pulse = (1 - Math.exp(-2200 * t)) * Math.exp(-250 * t);
+    const echo = Math.max(0, t - 0.006);
+    const reflection = 0.25 * (1 - Math.exp(-900 * echo)) * Math.exp(-160 * echo);
+    // A sharp injector knock and a longer, ragged combustion tail.
+    const knock = 0.46 * Math.exp(-1900 * t);
+    const rattle = Math.exp(-370 * t) + 0.36 * Math.exp(-70 * t);
+    for (const { start, strength } of strokes) {
+      const j = (start + i + exhaust.length) % exhaust.length;
+      const hiss = noise() * 2 - 1;
+      exhaust[j] += strength * (pulse * (1 + 0.45 * hiss) - reflection);
+      clatter[j] += strength * (knock + hiss * rattle);
     }
   }
-  return b;
+  return { exhaust, clatter };
 }
 
 function synth(ctx: AudioContext) {
@@ -41,24 +61,38 @@ function synth(ctx: AudioContext) {
   const grains = noise.getChannelData(0);
   for (let i = 0; i < grains.length; i++) grains[i] = Math.random() * 2 - 1;
 
-  function voice(buffer: AudioBuffer, type: BiquadFilterType, hz: number, q: number, offset = 0) {
-    const source = ctx.createBufferSource(), tone = ctx.createBiquadFilter(), level = ctx.createGain();
+  function loop(buffer: AudioBuffer, offset = 0) {
+    const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.loop = true;
+    source.start(0, offset);
+    return source;
+  }
+  function voice(source: AudioBufferSourceNode, type: BiquadFilterType, hz: number, q: number) {
+    const tone = ctx.createBiquadFilter(), level = ctx.createGain();
     tone.type = type;
     tone.Q.value = q;
     tone.frequency.value = hz;
     level.gain.value = 0;
     source.connect(tone).connect(level).connect(out);
-    source.start(0, offset);
     return { rate: source.playbackRate, gain: level.gain, frequency: tone.frequency };
   }
-  const diesel = voice(engineBuffer(ctx), 'lowpass', 750, 0.2);
-  const air = voice(noise, 'bandpass', 320, 0.74, 0.6);
-  const road = voice(noise, 'bandpass', 1540, 0.86, 2.4);
-  const creak = voice(noise, 'bandpass', 230, 15, 1.1);
-  const spring = voice(noise, 'lowpass', 95, 1.8);
-  const hit = voice(noise, 'bandpass', 4300, 1.8, 3.2);
+  // Only the firing cadence follows the revs. Keep the exhaust and engine
+  // block resonances in Hz so the bass stays put as the truck accelerates.
+  const { exhaust, clatter } = dieselLoop(ctx.sampleRate);
+  const pipe = ctx.createBuffer(1, exhaust.length, ctx.sampleRate);
+  const block = ctx.createBuffer(1, clatter.length, ctx.sampleRate);
+  pipe.getChannelData(0).set(exhaust);
+  block.getChannelData(0).set(clatter);
+  const pulses = loop(pipe);
+  const rumble = voice(pulses, 'bandpass', 84, 0.95);
+  const growl = voice(pulses, 'bandpass', 265, 1.15);
+  const knock = voice(loop(block, 0.011), 'bandpass', 800, 1.2); // injection leads the exhaust
+  const air = voice(loop(noise, 0.6), 'bandpass', 320, 0.74);
+  const road = voice(loop(noise, 2.4), 'bandpass', 1540, 0.86);
+  const creak = voice(loop(noise, 1.1), 'bandpass', 230, 15);
+  const spring = voice(loop(noise), 'lowpass', 95, 1.8);
+  const hit = voice(loop(noise, 3.2), 'bandpass', 4300, 1.8);
   let impact = 0;
   let previousLoad = 0;
   return (motion: Motion, rpm: number, wind: Wind, softness: number, volume: number, cabin: boolean) => {
@@ -66,12 +100,16 @@ function synth(ctx: AudioContext) {
     const set = (p: AudioParam, v: number, ramp = 0.09) => p.setTargetAtTime(v, t, ramp);
     const speed = clamp(Math.abs(motion.speed) / 22);
     const spray = (speed + motion.spin) * (0.19 + 0.81 * softness) * clamp(motion.load);
-    const load = motion.throttle * (0.58 + 0.42 * clamp(motion.load)) + 0.25 * motion.spin;
+    const load = clamp(motion.throttle * (0.58 + 0.42 * clamp(motion.load)) + 0.25 * motion.spin);
     const windSpeed = clamp(Math.hypot(wind.x, wind.z) / 17 + speed * 0.85);
     set(out.gain, volume * 0.7, 0.048);
-    set(diesel.rate, rpm / 0.2, 0.114);
-    set(diesel.gain, 0.19 + 0.26 * load);
-    set(diesel.frequency, (cabin ? 470 : 730) + load * (cabin ? 620 : 1570));
+    const rate = rpm / idle;
+    set(pulses.playbackRate, rate, 0.13);
+    set(knock.rate, rate, 0.13);
+    set(rumble.gain, 1.1 + 1.12 * load);
+    set(growl.gain, (0.64 + 0.54 * load) * (cabin ? 0.67 : 1));
+    set(knock.gain, (0.67 + 0.63 * load) * (cabin ? 0.32 : 1));
+    set(knock.frequency, 800 + 320 * load);
     set(air.gain, (0.026 + 0.47 * windSpeed * windSpeed) * (cabin ? 0.39 : 1), 0.25);
     set(air.frequency, 192 + windSpeed * 326);
     set(road.gain, (0.103 * speed + 0.15 * spray) * (cabin ? 0.5 : 1) * clamp(motion.load));

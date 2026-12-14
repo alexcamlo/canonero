@@ -8,15 +8,12 @@
     <style>
       html, body { margin: 0; height: 100%; overflow: hidden; background: #f8c487; }
       canvas { display: block; }
-      #hud, #hud-warning, #radio-track { position: fixed; font: 600 14px/1 system-ui, sans-serif; letter-spacing: 0.08em; color: #fff4e0; text-shadow: 0 1px 6px rgba(80, 40, 10, 0.5); pointer-events: none; transition: opacity 1s; }
+      #hud, #hud-warning { position: fixed; font: 600 14px/1 system-ui, sans-serif; letter-spacing: 0.08em; color: #fff4e0; text-shadow: 0 1px 6px rgba(80, 40, 10, 0.5); pointer-events: none; transition: opacity 1s; }
       #hud { top: 16px; left: 16px; display: flex; gap: 20px; }
       body { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-      #radio-track { top: calc(92px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); max-width: calc(100% - 24px); line-height: 1.4; text-align: right; opacity: 0; }
       @media (max-width: 600px) {
         body:has(#touch) #hud { top: calc(64px + env(safe-area-inset-top)); }
-        #radio-track { top: calc(120px + env(safe-area-inset-top)); }
       }
-      @media (prefers-reduced-motion: reduce) { #radio-track { transition: none; } }
       @media (pointer: coarse) { #touch kbd { display: none; } } /* no keyboard on phones */
       .ring { position: fixed; left: -60px; top: -60px; width: 120px; height: 120px; border-radius: 50%; border: 2px solid rgba(255, 244, 224, 0.5); opacity: 0; pointer-events: none; transition: opacity 0.2s; }
       .ring .knob { position: absolute; left: 36px; top: 36px; width: 48px; height: 48px; border-radius: 50%; background: rgba(255, 244, 224, 0.5); }
@@ -39,13 +36,12 @@
       </div>
       <div class="levels">
         <label>Vehicle &amp; wind <input type="range" min="0" max="100" id="effects-level" /><output for="effects-level"></output></label>
-        <label>Radio <input type="range" min="0" max="100" id="radio-level" /><output for="radio-level"></output></label>
       </div>
       <details>
         <summary>Driving controls</summary>
         <p>Steer with A / D. Hold W for power or tap to ease forward. S brakes, then reverses. Arrow keys and IJKL also work.</p>
         <p>Stuck in sand? Stop and tap Place boards or press B. The boards slide under the rear tyres. Drag gently up to drive or down to reverse. If you keep sliding, choose Firm ground.</p>
-        <p>V changes view. F rights the truck. R toggles radio and N skips a track.</p>
+        <p>V changes view. F rights the truck.</p>
         <p>On touchscreens, drag anywhere to drive. On a controller use the left stick and triggers, View for cameras, X for boards, B to flip, Y for map, A for photos and Start to pause.</p>
         <p>Use the D-pad to move through the menu or choose a destination on the map. A selects and B returns to driving.</p>
       </details>

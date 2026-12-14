@@ -1,7 +1,7 @@
 import type { createCameraRig } from './camera';
 import { createAtlas, metres } from './atlas';
 import { releaseInput } from './input';
-import { loadLevels, saveLevels, type Journal } from './journey';
+import { loadVolume, saveVolume, type Journal } from './journey';
 import { LAND, type Landscape } from './landscape';
 import { destinations, distance, type Site } from './sites';
 import type { createTruck } from './truck';
@@ -13,7 +13,7 @@ type Options = {
   land: Landscape; seed: string; journal: Journal;
   survey: (center: { x: number; z: number }, radius: number) => Site[];
   rig: ReturnType<typeof createCameraRig>; truck: ReturnType<typeof createTruck>;
-  save: () => boolean; reset: () => void; volume: (vehicle: number, music: number) => void;
+  save: () => boolean; reset: () => void; volume: (value: number) => void;
 };
 
 export function createExpedition({ land, seed, journal, rig, truck, save, reset, volume, survey }: Options) {
@@ -88,20 +88,19 @@ export function createExpedition({ land, seed, journal, rig, truck, save, reset,
     }
   }
 
-  const levels = loadLevels();
-  volume(...levels);
-  for (const [i, id] of ['effects-level', 'radio-level'].entries()) {
-    const input = el<HTMLInputElement>(id);
-    const output = document.querySelector<HTMLOutputElement>('output[for="' + id + '"]')!;
-    input.value = String(Math.round(levels[i] * 100));
-    output.value = input.value + '%';
-    input.addEventListener('input', () => {
-      levels[i] = Number(input.value) / 100;
-      output.value = input.value + '%';
-      volume(...levels);
-      saveLevels(levels);
-    });
+  const level = el<HTMLInputElement>('effects-level');
+  const percent = document.querySelector<HTMLOutputElement>('output[for="effects-level"]')!;
+  function applyVolume(value: number) {
+    volume(value);
+    level.value = String(Math.round(value * 100));
+    percent.value = level.value + '%';
   }
+  applyVolume(loadVolume());
+  level.addEventListener('input', () => {
+    const value = level.valueAsNumber / 100;
+    applyVolume(value);
+    saveVolume(value);
+  });
 
   function capture() {
     if (mode !== 'photo' || capturing) return;

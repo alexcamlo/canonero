@@ -9,7 +9,6 @@ import { createExpedition } from './expedition';
 import { createJournal, latestSeed, loadJourney, saveJourney } from './journey';
 import { createHud } from './hud';
 import { readInput, releaseInput } from './input';
-import { createRadio } from './radio';
 import { loadRocks } from './rocks';
 import { createScene } from './scene';
 import { createSand, loadSand } from './sand';
@@ -68,11 +67,10 @@ if (saved) tracks.restore(saved.tracks);
 const journal = createJournal(saved?.journal);
 createTouchControls();
 const sound = createSound();
-const radio = createRadio();
 const fwd = new THREE.Vector3();
 const ui = createExpedition({
   seed, land: landscape, journal: journal.data, rig, truck, save, survey: scenery.survey,
-  volume(vehicle, music) { sound.setVolume(vehicle); radio.setVolume(music); },
+  volume: sound.setVolume,
   reset() {
     const p = truck.body.translation();
     const spot = findFlatSpot(height, softness, p.x, p.z);

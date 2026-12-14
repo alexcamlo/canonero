@@ -116,14 +116,16 @@ export function saveJourney(data: Journey) {
   }
 }
 
-export function loadLevels(): [number, number] {
+export function loadVolume(): number {
   try {
     const value = JSON.parse(localStorage.getItem(AUDIO) ?? 'null');
-    if (tuple(value, 2) && value.every(unit)) return [value[0], value[1]];
-  } catch { /* use the in-memory levels */ }
-  return [0.52, 0.5];
+    // Older saves stored two levels, with vehicle sound first.
+    const volume = Array.isArray(value) && value.length === 2 ? value[0] : value;
+    if (unit(volume)) return volume;
+  } catch { /* use the default volume */ }
+  return 0.52;
 }
 
-export function saveLevels(levels: [number, number]) {
-  try { localStorage.setItem(AUDIO, JSON.stringify(levels)); } catch { /* still adjustable for the current drive */ }
+export function saveVolume(volume: number) {
+  try { localStorage.setItem(AUDIO, JSON.stringify(volume)); } catch { /* still adjustable for the current drive */ }
 }

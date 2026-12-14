@@ -38,15 +38,9 @@ kbd { font: 500 11px/1.3 ui-monospace, monospace; opacity: 0.72; }
 }
 #touch button { border-radius: 11px; font-size: 13px; padding: 0 11px; min-width: 42px; }
 #touch button kbd { color: #ffdda7; }
-#touch button[aria-pressed=true] { color: var(--signal); }
 #touch #pause { display: grid; place-items: center; }
-#touch #radio { order: -1; }
-#touch #map-button { order: -2; }
-#touch #flip { order: 1; }
-#touch #pause { order: 2; }
 #touch.quiet:not(:hover):not(:focus-within) { opacity: 0.58; }
-#music-credits { color: var(--paper); background: var(--glass); font-size: 11px; padding: 8px 13px; }
-#hud, #hud-warning, #radio-track, #notice, #bearing {
+#hud, #hud-warning, #notice, #bearing {
   color: var(--paper);
   text-shadow: 0 1px 5px #20170bc2;
   line-height: 1.4;
@@ -76,7 +70,6 @@ kbd { font: 500 11px/1.3 ui-monospace, monospace; opacity: 0.72; }
 }
 #hud-warning button:disabled { background: var(--paper); opacity: 0.8; cursor: default; }
 #hud-warning button:enabled:active { background: var(--paper); }
-body:has(#hud-warning:not([hidden])) #radio-track { top: calc(164px + env(safe-area-inset-top)); }
 @media (pointer: coarse) {
   #hud-warning kbd, #boards kbd { display: none; }
 }
@@ -102,7 +95,7 @@ body:has(#hud-warning:not([hidden])) #radio-track { top: calc(164px + env(safe-a
 #bearing { left: var(--inset); bottom: calc(16px + env(safe-area-inset-bottom)); font-variant-numeric: tabular-nums; }
 #bearing span { display: inline-block; font-size: 21px; margin-right: 10px; line-height: 1; color: var(--signal); }
 #bearing strong { vertical-align: 2px; font-size: 13px; }
-body:has(dialog[open]) :is(#touch, #notice, #hud, #bearing, #hud-warning, #music-credits, #radio-track) { visibility: hidden; }
+body:has(dialog[open]) :is(#touch, #notice, #hud, #bearing, #hud-warning) { visibility: hidden; }
 
 dialog {
   box-sizing: border-box;

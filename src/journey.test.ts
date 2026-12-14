@@ -1,6 +1,23 @@
-import { expect, test } from 'vitest';
-import { alignJourney, createJournal, decodeJourney, type Journey } from './journey';
+import { expect, test, vi } from 'vitest';
+import { alignJourney, createJournal, decodeJourney, loadVolume, saveVolume, type Journey } from './journey';
 import type { Site } from './sites';
+
+test('vehicle volume keeps earlier settings including mute, then saves a single level', () => {
+  let saved = '[0,0.72]';
+  vi.stubGlobal('localStorage', {
+    getItem: () => saved,
+    setItem: (_key: string, value: string) => { saved = value; },
+  });
+  try {
+    expect(loadVolume()).toBe(0);
+    saved = '[0.67,0.12]';
+    expect(loadVolume()).toBe(0.67);
+    saveVolume(0.38);
+    expect(saved).toBe('0.38');
+    expect(loadVolume()).toBe(0.38);
+    for (saved of ['null', 'broken', '1.2', '[-1,0]', 'true']) expect(loadVolume()).toBe(0.52);
+  } finally { vi.unstubAllGlobals(); }
+});
 
 const spring: Site = { id: 'oasis/0/1', kind: 'oasis', x: -40, y: 1.25, z: 920 };
 const trip: Journey = {
