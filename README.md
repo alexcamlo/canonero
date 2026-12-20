@@ -39,3 +39,11 @@ Your browser saves each seed separately every 12 seconds, when you pause and whe
 ## Sound
 
 The browser synthesizes the diesel engine, suspension, wind and tyre sounds after your first interaction. Adjust **Vehicle & wind** in the pause menu to change the volume.
+
+## Graphics
+
+WebGL is the default renderer. Both renderers blend cached sky lighting as the day advances. The game generates terrain in a background worker when available. On touchscreens it can lower the driving resolution and mirror refresh rate to keep up with the scene. Photo mode always uses the full game resolution.
+
+To try the experimental WebGPU renderer, add `?renderer=webgpu` to the URL. If your drive already has a seed, append `&renderer=webgpu` instead. Remove that parameter to switch back. The game falls back to WebGL if WebGPU cannot start. The game canvas reports the active renderer in `data-renderer`.
+
+The preview uses the same saves, driving physics, cameras and mirrors. It includes sand ripples, tyre impressions and terrain shadows. Rocks, cliffs, paint and water use simpler materials. Dust plumes, lamp halos, salt crust details and heat shimmer are currently WebGL-only.

@@ -2,17 +2,36 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import { stoneGLSL, type GroundMaps } from './rocks';
 import { rippleGLSL, sandGLSL, sandLighting } from './sand';
-import { softness } from './terrain';
+import {
+  buildChunk, CHUNK_CELLS, CHUNK_SIZE, FAR_CELLS,
+  type ChunkData, type ChunkRequest, type Height, type TerrainJob, type TerrainResult,
+} from './chunkTerrain';
 import type { Landscape } from './landscape';
 
-export const CHUNK_SIZE = 64; // m
-export const CHUNK_CELLS = 32; // grid cells per side (2 m spacing)
-const RADIUS = 5; // drivable chunks (mesh + collider) kept around the truck
-const FAR_RADIUS = 12; // render-only coarse chunks out to here; scene fog must fully hide this distance
-const FAR_CELLS = CHUNK_CELLS / 4; // 8 m spacing is plenty under the haze
-const SKIRT = 8; // m a coarse chunk's edge hangs down, hiding cracks where it meets finer neighbours
+export { CHUNK_CELLS, CHUNK_SIZE, chunkHeights } from './chunkTerrain';
 
-type Height = (x: number, z: number) => number;
+const RADIUS = 5; // drivable chunks (mesh + collider) kept around the truck
+const FAR_RADIUS = 12; // fog hides the boundary of the coarse render-only terrain
+const QUEUE_LIMIT = 8;
+const WORKER_TIMEOUT = 5000;
+
+const offsets: { dx: number; dz: number; d2: number }[] = [];
+for (let dz = -FAR_RADIUS; dz <= FAR_RADIUS; dz++) {
+  for (let dx = -FAR_RADIUS; dx <= FAR_RADIUS; dx++) {
+    const d2 = dx * dx + dz * dz;
+    if (d2 <= FAR_RADIUS ** 2) offsets.push({ dx, dz, d2 });
+  }
+}
+offsets.sort((a, b) => a.d2 - b.d2);
+
+function chunkKey(cx: number, cz: number) {
+  return `${cx},${cz}`;
+}
+
+function topology(cells: number) {
+  const plane = new THREE.PlaneGeometry(1, 1, cells, cells);
+  return { index: plane.index!.array, uv: plane.attributes.uv.array };
+}
 
 // Gravel and sliding grains sit on the rendered triangle. Sampling the
 // continuous height instead can leave them hovering above sharp crests.
@@ -27,133 +46,176 @@ export function groundAt(height: Height, x: number, z: number, normal?: THREE.Ve
   return a + (dx * (x - x0 - step) + dz * (z - z0)) / step;
 }
 
-// Heights for chunk (cx, cz), centred at (cx, cz) * CHUNK_SIZE, in Rapier's heightfield layout
-// (column-major: consecutive values walk along z). Samples sit on one world-aligned grid, so
-// neighbouring chunks share their edge samples exactly: no seams.
-export function chunkHeights(height: Height, cx: number, cz: number, cells = CHUNK_CELLS) {
-  const n = cells + 1;
-  const step = CHUNK_SIZE / cells;
-  const x0 = (cx - 0.5) * CHUNK_SIZE;
-  const z0 = (cz - 0.5) * CHUNK_SIZE;
-  const heights = new Float32Array(n * n);
-  for (let xi = 0; xi < n; xi++) {
-    for (let zi = 0; zi < n; zi++) heights[zi + xi * n] = height(x0 + xi * step, z0 + zi * step);
-  }
-  return heights;
-}
+type LoadedChunk = { cx: number; cz: number; mesh: THREE.Mesh; collider?: RAPIER.Collider };
+type PendingChunk = { chunk: ChunkRequest; data?: ChunkData };
 
 export function createChunks(world: RAPIER.World, scene: THREE.Scene, landscape: Landscape, sand: GroundMaps) {
-  const { height, groundColor } = landscape;
   const air = { value: new THREE.Vector2() };
   const material = createSandMaterial(sand, air);
-  const color = new THREE.Color();
-  const chunks = new Map<string, { cx: number; cz: number; mesh: THREE.Mesh; collider: RAPIER.Collider }>();
-  const far = new Map<string, { cx: number; cz: number; mesh: THREE.Mesh }>();
+  const fineTopology = topology(CHUNK_CELLS);
+  const coarseTopology = topology(FAR_CELLS + 2); // skirt adds a cell at each edge
+  const loaded = new Map<string, LoadedChunk>();
+  const pending = new Map<number, PendingChunk>();
+  const queued = new Set<string>();
+  let nextId = 0;
+  let lastResultAt = 0;
+  let worker: Worker | undefined;
+  let fx = Infinity, fz = Infinity;
+  let settled = false;
 
-  function surface(cx: number, cz: number, heights: Float32Array, cells: number, skirt: boolean) {
-    const n = cells + 1;
-    const step = CHUNK_SIZE / cells;
-    const x0 = (cx - 0.5) * CHUNK_SIZE;
-    const z0 = (cz - 0.5) * CHUNK_SIZE;
-    const at = (xi: number, zi: number) => xi >= 0 && xi < n && zi >= 0 && zi < n ? heights[zi + xi * n] : height(x0 + xi * step, z0 + zi * step);
-    const s = skirt ? 1 : 0; // the skirt is one extra ring of vertices folded straight down
-    const m = n + 2 * s;
-    const geometry = new THREE.PlaneGeometry(1, 1, m - 1, m - 1).rotateX(-Math.PI / 2);
-    const { position, normal } = geometry.attributes;
-    const colors = new Float32Array(m * m * 3);
-    const surfaceType = new Float32Array(m * m * 4);
-    // Plane vertices run x-fastest from -z to +z; heights run z-fastest.
-    for (let zi = 0; zi < m; zi++) {
-      for (let xi = 0; xi < m; xi++) {
-        const i = Math.min(Math.max(xi - s, 0), cells);
-        const j = Math.min(Math.max(zi - s, 0), cells);
-        const v = xi + zi * m;
-        const sag = i === xi - s && j === zi - s ? 0 : SKIRT;
-        position.setXYZ(v, i * step - CHUNK_SIZE / 2, heights[j + i * n] - sag, j * step - CHUNK_SIZE / 2);
-        // Smooth normals from central differences on the world grid, so neighbours agree at shared edges.
-        normal.setXYZ(v, at(i - 1, j) - at(i + 1, j), 2 * step, at(i, j - 1) - at(i, j + 1));
-        const soft = softness(heights[j + i * n], at(i + 1, j), at(i - 1, j), at(i, j + 1), at(i, j - 1), step); // reuses the grid's heights
-        const [r, g, b] = groundColor(x0 + i * step, z0 + j * step, soft);
-        const { kind, weight, wall } = landscape.sample(x0 + i * step, z0 + j * step);
-        surfaceType[v * 4] = kind === 2 ? weight : 0;
-        surfaceType[v * 4 + 1] = kind === 3 ? weight : 0;
-        surfaceType[v * 4 + 2] = wall * weight;
-        surfaceType[v * 4 + 3] = soft;
-        color.setRGB(r, g, b, THREE.SRGBColorSpace).toArray(colors, v * 3); // to linear working space
+  function stopWorker() {
+    worker?.terminate();
+    worker = undefined;
+    pending.clear();
+    queued.clear();
+  }
+
+  try {
+    const terrainWorker = new Worker(new URL('./chunkTerrain.worker.ts', import.meta.url), { type: 'module' });
+    worker = terrainWorker;
+    terrainWorker.onmessage = ({ data: { id, data } }: MessageEvent<TerrainResult>) => {
+      const job = pending.get(id);
+      if (job) {
+        job.data = data;
+        lastResultAt = performance.now();
       }
-    }
-    geometry.normalizeNormals();
-    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    geometry.setAttribute('surfaceType', new THREE.BufferAttribute(surfaceType, 4));
+    };
+    terrainWorker.onerror = terrainWorker.onmessageerror = () => {
+      if (worker === terrainWorker) stopWorker();
+    };
+  } catch {
+    // Module workers may be unavailable or blocked by the hosting page.
+  }
+
+  function remove(chunk: LoadedChunk) {
+    scene.remove(chunk.mesh);
+    chunk.mesh.geometry.dispose();
+    if (chunk.collider) world.removeCollider(chunk.collider, false);
+  }
+
+  function install({ cx, cz, fine }: ChunkRequest, data: ChunkData) {
+    const { index, uv } = fine ? fineTopology : coarseTopology;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setIndex(new THREE.BufferAttribute(index, 1));
+    geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+    geometry.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(data.colors, 3));
+    geometry.setAttribute('surfaceType', new THREE.BufferAttribute(data.surfaceType, 4));
     geometry.computeBoundingSphere();
 
     const mesh = new THREE.Mesh(geometry, material);
     mesh.position.set(cx * CHUNK_SIZE, 0, cz * CHUNK_SIZE);
-    scene.add(mesh);
-    return mesh;
-  }
-
-  function remove(mesh: THREE.Mesh) {
-    scene.remove(mesh);
-    mesh.geometry.dispose();
-  }
-
-  function add(cx: number, cz: number) {
-    const heights = chunkHeights(height, cx, cz);
-    const mesh = surface(cx, cz, heights, CHUNK_CELLS, false);
-    mesh.receiveShadow = mesh.castShadow = true;
-    const collider = world.createCollider(
-      RAPIER.ColliderDesc.heightfield(CHUNK_CELLS, CHUNK_CELLS, heights, { x: CHUNK_SIZE, y: 1, z: CHUNK_SIZE })
+    mesh.receiveShadow = mesh.castShadow = fine;
+    const collider = fine ? world.createCollider(
+      RAPIER.ColliderDesc.heightfield(CHUNK_CELLS, CHUNK_CELLS, data.heights, { x: CHUNK_SIZE, y: 1, z: CHUNK_SIZE })
         .setTranslation(cx * CHUNK_SIZE, 0, cz * CHUNK_SIZE),
-    );
-    chunks.set(`${cx},${cz}`, { cx, cz, mesh, collider });
+    ) : undefined;
+    scene.add(mesh);
+
+    const key = chunkKey(cx, cz);
+    const previous = loaded.get(key);
+    if (previous) remove(previous);
+    loaded.set(key, { cx, cz, mesh, collider });
   }
 
-  function addFar(cx: number, cz: number) {
-    far.set(`${cx},${cz}`, { cx, cz, mesh: surface(cx, cz, chunkHeights(height, cx, cz, FAR_CELLS), FAR_CELLS, true) });
+  function loadNow(chunk: ChunkRequest) {
+    install(chunk, buildChunk(landscape, chunk));
   }
 
-  // Load chunks within RADIUS of the focus, drop ones beyond RADIUS + 1 (slack so the border doesn't thrash).
-  // Coarse chunks fill every other spot out to FAR_RADIUS and never overlap a drivable one. New chunks
-  // appear at the fogged rim, so spreading them over frames (budget) hides the generation cost.
-  let builtX = Infinity, builtZ = Infinity;
+  function needs(cx: number, cz: number, fine: boolean, d2: number) {
+    const current = loaded.get(chunkKey(cx, cz));
+    if (fine) return d2 <= RADIUS ** 2 && !current?.collider;
+    // Keep an existing drivable chunk until its coarse replacement arrives.
+    return d2 <= FAR_RADIUS ** 2 && (!current || (d2 > (RADIUS + 1) ** 2 && !!current.collider));
+  }
+
+  function queue(chunk: ChunkRequest) {
+    const id = nextId++;
+    const job: TerrainJob = { id, seed: landscape.seed, chunk };
+    if (pending.size === 0) lastResultAt = performance.now();
+    try {
+      worker!.postMessage(job);
+    } catch {
+      stopWorker();
+      return false;
+    }
+    pending.set(id, { chunk });
+    queued.add(chunkKey(chunk.cx, chunk.cz));
+    return true;
+  }
+
+  function collect(fineBudget: number, coarseBudget: number) {
+    for (const [id, { chunk, data }] of pending) {
+      if (!data) continue;
+      const { cx, cz, fine } = chunk;
+      const wanted = needs(cx, cz, fine, (cx - fx) ** 2 + (cz - fz) ** 2);
+      if (wanted && (fine ? fineBudget <= 0 : coarseBudget <= 0)) continue;
+      pending.delete(id);
+      queued.delete(chunkKey(cx, cz));
+      if (!wanted) continue;
+      install(chunk, data);
+      if (fine) fineBudget--;
+      else coarseBudget--;
+    }
+  }
+
+  function fill(fine: boolean, budget: number) {
+    let remaining = false;
+    for (const { dx, dz, d2 } of offsets) {
+      if (fine && d2 > RADIUS ** 2) break;
+      const cx = fx + dx, cz = fz + dz;
+      if (!needs(cx, cz, fine, d2)) continue;
+      if (budget <= 0 || queued.has(chunkKey(cx, cz)) || pending.size >= QUEUE_LIMIT) {
+        remaining = true;
+        continue;
+      }
+      const chunk = { cx, cz, fine };
+      if (worker && queue(chunk)) remaining = true;
+      else loadNow(chunk);
+      budget--;
+    }
+    return remaining;
+  }
+
   function update(focus: THREE.Vector3, budget = 2) {
-    const fx = Math.round(focus.x / CHUNK_SIZE);
-    const fz = Math.round(focus.z / CHUNK_SIZE);
-    if (builtX === fx && builtZ === fz) return;
-    builtX = builtZ = Infinity;
-    for (const [key, c] of chunks) {
-      if ((c.cx - fx) ** 2 + (c.cz - fz) ** 2 <= (RADIUS + 1) ** 2) continue;
-      remove(c.mesh);
-      world.removeCollider(c.collider, false);
-      chunks.delete(key);
-      addFar(c.cx, c.cz); // straight away, so no hole opens; a coarse chunk is ~1/15 the work
-    }
-    for (const [key, c] of far) {
-      if ((c.cx - fx) ** 2 + (c.cz - fz) ** 2 <= (FAR_RADIUS + 1) ** 2) continue;
-      remove(c.mesh);
-      far.delete(key);
-    }
-    let farBudget = budget * 4;
-    for (let dx = -FAR_RADIUS; dx <= FAR_RADIUS; dx++) {
-      for (let dz = -FAR_RADIUS; dz <= FAR_RADIUS; dz++) {
-        const key = `${fx + dx},${fz + dz}`;
-        const d2 = dx * dx + dz * dz;
-        if (budget > 0 && d2 <= RADIUS * RADIUS && !chunks.has(key)) {
-          if (far.has(key)) remove(far.get(key)!.mesh);
-          far.delete(key);
-          add(fx + dx, fz + dz);
-          budget--;
-        } else if (farBudget > 0 && d2 <= FAR_RADIUS * FAR_RADIUS && !chunks.has(key) && !far.has(key)) {
-          addFar(fx + dx, fz + dz);
-          farBudget--;
+    const x = Math.round(focus.x / CHUNK_SIZE), z = Math.round(focus.z / CHUNK_SIZE);
+    if (x !== fx || z !== fz) {
+      const jump = Math.max(Math.abs(x - fx), Math.abs(z - fz)) > RADIUS;
+      fx = x;
+      fz = z;
+      settled = false;
+      for (const [key, c] of loaded) {
+        if ((c.cx - fx) ** 2 + (c.cz - fz) ** 2 <= (FAR_RADIUS + 1) ** 2) continue;
+        remove(c);
+        loaded.delete(key);
+      }
+      // Startup/teleport must have ground under the truck before physics runs.
+      for (let dz = -1; dz <= 1; dz++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const cx = fx + dx, cz = fz + dz;
+          if (!loaded.get(chunkKey(cx, cz))?.collider) loadNow({ cx, cz, fine: true });
+        }
+      }
+      // Fill the visible horizon on the first frame and after a discontinuous move.
+      // During ordinary driving the worker streams new chunks at the fogged rim.
+      if (jump) {
+        for (const { dx, dz } of offsets) {
+          const cx = fx + dx, cz = fz + dz;
+          if (!loaded.has(chunkKey(cx, cz))) loadNow({ cx, cz, fine: false });
         }
       }
     }
-    if (budget > 0 && farBudget > 0) {
-      builtX = fx;
-      builtZ = fz;
+
+    if (settled || budget <= 0) return;
+    if (worker && performance.now() - lastResultAt > WORKER_TIMEOUT && [...pending.values()].some(job => !job.data)) {
+      stopWorker();
     }
+    const fineBudget = Math.min(budget, 2);
+    collect(fineBudget, fineBudget * 4);
+    const fineRemaining = fill(true, worker ? fineBudget : Math.min(fineBudget, 1));
+    const coarseRemaining = fill(false, Math.min(QUEUE_LIMIT - fineBudget, fineBudget * 4));
+    settled = !fineRemaining && !coarseRemaining && pending.size === 0;
   }
 
   return { update, atmosphere: (time: number, heat: number) => air.value.set(time, heat) };

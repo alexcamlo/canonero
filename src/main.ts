@@ -6,6 +6,7 @@ import { createChunks, groundAt } from './chunks';
 import { detailTruck } from './details';
 import { createDust } from './dust';
 import { createExpedition } from './expedition';
+import { createGraphicsQuality, FULL_GRAPHICS_QUALITY } from './graphicsQuality';
 import { createJournal, latestSeed, loadJourney, saveJourney } from './journey';
 import { createHud } from './hud';
 import { readInput, releaseInput } from './input';
@@ -14,7 +15,6 @@ import { createScene } from './scene';
 import { createSand, loadSand } from './sand';
 import { createLandscape, LAND } from './landscape';
 import { createScenery } from './scenery';
-import { createMirrors } from './mirrors';
 import { createSound, engineSpeed } from './sound';
 import { createWeather } from './weather';
 import { findFlatSpot, seedFromUrl } from './terrain';
@@ -37,11 +37,20 @@ world.timestep = STEP;
 const seed = seedFromUrl(latestSeed());
 const landscape = createLandscape(seed);
 const saved = loadJourney(seed, (x, z) => groundAt(landscape.duneOffset, x, z));
-const { renderer, scene, camera, update, time, sunDirection } = createScene(saved?.clock);
 const { height, softness, spawn } = landscape;
 const sand = createSand(scans, height);
-const start = saved ? new THREE.Vector3().fromArray(saved.truck.position) : new THREE.Vector3(spawn.x, height(spawn.x, spawn.z) + 1.5, spawn.z);
 const ground = { ...sand.uniforms, ...rocks.maps };
+// ?renderer=webgpu opts into the WebGPU preview (see webgpu.ts). Without WebGPU, keep the WebGL game.
+const preview = new URLSearchParams(location.search).get('renderer') === 'webgpu' && 'gpu' in navigator && navigator.gpu
+  ? await import('./webgpu').then((m) => m.createWebGPUScene(ground, saved?.clock, saved?.elapsed)).catch((error) => {
+    console.warn('WebGPU preview unavailable, using WebGL', error);
+    return undefined;
+  })
+  : undefined;
+const { renderer, scene, camera, update, time, sunDirection, makeMirrors } = preview ?? createScene(saved?.clock);
+renderer.domElement.dataset.renderer = preview ? 'webgpu' : 'webgl';
+const quality = matchMedia('(pointer: coarse)').matches ? createGraphicsQuality() : undefined;
+const start = saved ? new THREE.Vector3().fromArray(saved.truck.position) : new THREE.Vector3(spawn.x, height(spawn.x, spawn.z) + 1.5, spawn.z);
 const chunks = createChunks(world, scene, landscape, ground);
 chunks.update(start, Infinity);
 
@@ -57,7 +66,7 @@ if (!saved) {
 }
 truck.render(1);
 const details = detailTruck(truck, scene);
-const mirrors = createMirrors(truck, scene, renderer);
+const mirrors = makeMirrors(truck);
 const rig = createCameraRig(camera, truck, height, saved?.view);
 const weather = createWeather(seed, saved?.elapsed);
 const scenery = createScenery(seed, world, scene, landscape, spawn, rocks, ground);
@@ -94,6 +103,7 @@ let acc = 0;
 let last = performance.now();
 document.addEventListener('visibilitychange', () => {
   last = performance.now();
+  quality?.reset();
   if (document.hidden) {
     releaseInput();
     save();
@@ -113,10 +123,18 @@ renderer.setAnimationLoop((now) => {
   ui.controller(input.pad, elapsed);
   const photo = ui.mode() === 'photo';
   const stopped = ui.mode() !== 'drive';
+  if (stopped || resized) quality?.reset();
+  else quality?.sample(elapsed * 1000);
   // A static menu needs no GPU work after the first paused frame.
   if (stopped && paused && !photo && !resized) return;
   paused = stopped && !photo;
   resized = false;
+  const graphics = (!photo && quality?.current()) || FULL_GRAPHICS_QUALITY;
+  if (quality) {
+    const maxPixelRatio = Math.min(devicePixelRatio, 1.5);
+    const pixelRatio = Math.max(Math.min(1, maxPixelRatio), maxPixelRatio * graphics.resolution);
+    if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
+  }
   const dt = stopped ? 0 : elapsed;
   acc += dt;
   while (acc >= STEP) {
@@ -133,8 +151,8 @@ renderer.setAnimationLoop((now) => {
   if (!stopped) {
     hud.update(state, fwd.x, fwd.z, dt);
     tracks.update(wind.time, state.sinkage);
-    chunks.update(center);
   }
+  if (!stopped || photo) chunks.update(center);
   rig.update(dt, photo);
   const level = update(dt, center, wind.storm);
   sand.update(truck, fwd, sunDirection, wind.storm);
@@ -155,7 +173,7 @@ renderer.setAnimationLoop((now) => {
       ui.notify('Storage unavailable · this drive cannot be saved');
     }
   }
-  mirrors(inside, now);
+  mirrors(inside, now, graphics.mirrorFps);
   renderer.render(scene, camera);
   ui.afterRender(renderer.domElement);
 });

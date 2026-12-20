@@ -7,7 +7,7 @@ import type { createTruck } from './truck';
 // flags a fresh strip after a jump so it never joins a previous touchdown.
 export type TrackSample = [number, number, number, number, number, number, number];
 
-const TRACKS = {
+export const TRACKS = {
   segmentsPerWheel: 1024,
   spacing: 0.3, // m
   width: 0.46, // m, footprint plus displaced shoulders

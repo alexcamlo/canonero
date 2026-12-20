@@ -142,6 +142,6 @@ export function createLandscape(seed: string) {
     const { kind, dx, dz } = sample(x, z);
     return kind === 3 && Math.hypot(dx / 1.5, dz) < SPRING_RADIUS ? -y : 0;
   }
-  return { height, softness, groundColor, district, region, sample, pass, waterDepth, spawn, duneOffset, sandCover };
+  return { seed, height, softness, groundColor, district, region, sample, pass, waterDepth, spawn, duneOffset, sandCover };
 }
 export type Landscape = ReturnType<typeof createLandscape>;

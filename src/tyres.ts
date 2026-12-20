@@ -34,7 +34,7 @@ export function detailTyres(truck: ReturnType<typeof createTruck>, dust: { value
     const rubber = wheel.children.find((o) => o instanceof THREE.Mesh && o.material.name === 'rubber') as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
     const blocks = new THREE.Mesh(tread, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }));
     blocks.name = 'all-terrain-tread';
-    blocks.castShadow = blocks.receiveShadow = true;
+    blocks.receiveShadow = true;
     wheel.add(blocks);
     rubber.material = rubber.material.clone();
     for (const part of [rubber, blocks]) {

@@ -5,6 +5,7 @@ import { Parts } from './geometry';
 import type { createTruck } from './truck';
 import { detailTyres } from './tyres';
 import { undercarriage } from './undercarriage';
+import { configureTruckShadows } from './truckShadows';
 
 function finish(material: THREE.MeshStandardMaterial, dust: { value: number }, rearWindow = false) {
   material.customProgramCacheKey = () => rearWindow ? 'rear-dust' : 'champagne';
@@ -152,6 +153,7 @@ export function detailTruck(truck: ReturnType<typeof createTruck>, scene: THREE.
   const updateKit = fitEquipment(truck, scene);
   const updateTyres = detailTyres(truck, dust);
   const updateAxles = undercarriage(truck);
+  configureTruckShadows(truck.mesh);
   const glow = halos(body);
   const tail = materials.get('tail-lamp')!;
   const clear = materials.get('rear-clear-lens')!;

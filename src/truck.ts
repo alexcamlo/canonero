@@ -5,6 +5,7 @@ import { GEARBOX, shift } from './gearbox';
 import { drag, stepSinkage, traction, wheelSpin } from './sinkage';
 import { createTruckModel } from './truckModel';
 import { createRuts, rutSoftness, type Rut } from './ruts';
+import { addTruckShadows } from './truckShadows';
 
 // Truck faces +x (Rapier's default vehicle forward axis), y is up, +z is the right side.
 export const TRUCK = {
@@ -94,9 +95,9 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
   mesh.add(sprung, ...wheels);
   const headlamps = new Set<THREE.MeshStandardMaterial>();
   mesh.traverse((o) => {
-    o.castShadow = true;
     if (o instanceof THREE.Mesh && o.material instanceof THREE.MeshStandardMaterial && o.material.name === 'headlamp') headlamps.add(o.material);
   });
+  addTruckShadows(visualBody, wheels);
   scene.add(mesh);
 
   // Headlights, added after the shadow pass above: the sun/moon stays the only shadow caster.
