@@ -157,7 +157,7 @@ export function createCabin(truck: ReturnType<typeof createTruck>) {
 
   return (inside: boolean, light: number, gear: number, rpm: number) => {
     driver.visible = !inside;
-    steering.rotation.x = truck.motion.steer * 5.4;
+    steering.rotation.x = -truck.motion.steer * 5.4; // +steer = left; +x rotation turns the rim right
     dials.mesh.visible = inside;
     if (inside) dials.draw(Math.round(Math.abs(truck.motion.speed) * 3.6), Math.round(rpm * 42) * 100,
       truck.motion.reversing ? 'R' : 'D' + gear, light);
