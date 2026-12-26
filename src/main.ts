@@ -20,13 +20,18 @@ import { createWeather } from './weather';
 import { findFlatSpot, seedFromUrl } from './terrain';
 import { createTouchControls } from './touch';
 import { createTracks } from './tracks';
-import { createTruck } from './truck';
+import { createTruck, switchTruck } from './truck';
 
 const STEP = 1 / 60;
 
 await RAPIER.init();
-const [{ scene: model }, scans, rocks] = await Promise.all([
-  new GLTFLoader().loadAsync(new URL('models/prado-j90.glb', document.baseURI).href), loadSand(), loadRocks(),
+const seed = seedFromUrl(latestSeed());
+const landscape = createLandscape(seed);
+const saved = loadJourney(seed, (x, z) => groundAt(landscape.duneOffset, x, z));
+const { height, softness, spawn } = landscape;
+const vehicle = saved?.truck.vehicle ?? 'canonero';
+const [model, scans, rocks] = await Promise.all([
+  vehicle === 'dreadnought' ? null : new GLTFLoader().loadAsync(new URL('models/prado-j90.glb', document.baseURI).href).then(g => g.scene), loadSand(), loadRocks(),
 ]).catch((error) => {
   document.body.textContent = 'Could not load the truck model. Reload to try again.';
   throw error;
@@ -34,10 +39,6 @@ const [{ scene: model }, scans, rocks] = await Promise.all([
 const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
 world.timestep = STEP;
 
-const seed = seedFromUrl(latestSeed());
-const landscape = createLandscape(seed);
-const saved = loadJourney(seed, (x, z) => groundAt(landscape.duneOffset, x, z));
-const { height, softness, spawn } = landscape;
 const sand = createSand(scans, height);
 const ground = { ...sand.uniforms, ...rocks.maps };
 // ?renderer=webgpu opts into the WebGPU preview (see webgpu.ts). Without WebGPU, keep the WebGL game.
@@ -77,7 +78,15 @@ const journal = createJournal(saved?.journal);
 createTouchControls();
 const sound = createSound();
 const fwd = new THREE.Vector3();
+let switching = false;
 const ui = createExpedition({
+  vehicle,
+  switchVehicle() {
+    switching = true;
+    if (save()) location.reload();
+    else switching = false;
+    return switching;
+  },
   seed, land: landscape, journal: journal.data, rig, truck, save, survey: scenery.survey,
   volume: sound.setVolume,
   reset() {
@@ -93,9 +102,10 @@ else ui.notify(matchMedia('(pointer: coarse)').matches ? 'Drag to drive · pause
 let lastSave = weather.wind.time;
 function save() {
   lastSave = weather.wind.time;
+  const snapshot = truck.snapshot();
   return saveJourney({
     version: 2, seed, clock: time(), elapsed: lastSave, view: rig.view(),
-    truck: truck.snapshot(), journal: journal.data, tracks: tracks.snapshot(),
+    truck: switching ? switchTruck(snapshot) : snapshot, journal: journal.data, tracks: tracks.snapshot(),
   });
 }
 
@@ -160,7 +170,7 @@ renderer.setAnimationLoop((now) => {
   const sites = scenery.update(center, wind, level);
   dust.update(dt, wind, level, renderer.domElement.height);
   truck.headlights(level);
-  const rpm = engineSpeed(truck.motion, state.rpm, state.gear);
+  const rpm = truck.racing ? state.rpm : engineSpeed(truck.motion, state.rpm, state.gear);
   const inside = rig.view() === 'driver' && !photo;
   details(level, inside, state.gear, rpm, renderer.domElement.height);
   sound.update(truck, rpm, wind, stopped, inside);

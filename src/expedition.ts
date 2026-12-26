@@ -14,9 +14,10 @@ type Options = {
   survey: (center: { x: number; z: number }, radius: number) => Site[];
   rig: ReturnType<typeof createCameraRig>; truck: ReturnType<typeof createTruck>;
   save: () => boolean; reset: () => void; volume: (value: number) => void;
+  vehicle: 'canonero' | 'dreadnought'; switchVehicle: () => boolean;
 };
 
-export function createExpedition({ land, seed, journal, rig, truck, save, reset, volume, survey }: Options) {
+export function createExpedition({ land, seed, journal, rig, truck, save, reset, volume, survey, vehicle, switchVehicle }: Options) {
   const menu = el<HTMLDialogElement>('menu');
   const map = el<HTMLDialogElement>('map');
   const places = el<HTMLSelectElement>('places');
@@ -32,6 +33,8 @@ export function createExpedition({ land, seed, journal, rig, truck, save, reset,
     el('clear-pin').hidden = !journal.pin;
   });
   const panels = { menu, map, photo };
+  el('switch-vehicle').querySelector('span')!.textContent =
+    'Switch to ' + (vehicle === 'canonero' ? 'Aston Martin Dreadnought' : 'Cañonero');
   addEventListener('pointerdown', () => {
     menu.classList.remove('pad');
     map.classList.remove('pad');
@@ -135,11 +138,13 @@ export function createExpedition({ land, seed, journal, rig, truck, save, reset,
   }
   click('boards', useBoards);
   click('reset', () => { reset(); close(); notify('Moved to firmer ground'); });
+  function saveBeforeLeaving(saved: boolean) {
+    if (!saved) el('save-status').textContent = 'Unable to save this drive. Free some storage first.';
+    return saved;
+  }
+  click('switch-vehicle', () => { saveBeforeLeaving(switchVehicle()); });
   click('new-drive', () => {
-    if (!save()) {
-      el('save-status').textContent = 'Unable to save this drive. Free some storage first.';
-      return;
-    }
+    if (!saveBeforeLeaving(save())) return;
     const url = new URL(location.href);
     url.searchParams.set('seed', Math.random().toString(36).slice(2, 8));
     url.searchParams.delete('time');

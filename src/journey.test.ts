@@ -70,3 +70,10 @@ test('the journal reveals new ground, records turns, announces discoveries once 
   expect(resumed.update({ x: 13, z: 95 }, [])).toBe('Waypoint reached');
   expect(resumed.data.pin).toBeUndefined();
 });
+
+test('sixth gear survives a Dreadnought save and is rejected for the four-speed truck', () => {
+  const snapshot = (vehicle: string) => JSON.stringify({ ...trip, truck: { ...trip.truck, vehicle, gear: 6 } });
+  expect(decodeJourney(snapshot('dreadnought'), trip.seed)?.truck.gear).toBe(6);
+  expect(decodeJourney(snapshot('canonero'), trip.seed)).toBeUndefined();
+  expect(decodeJourney(snapshot('unknown'), trip.seed)).toBeUndefined();
+});

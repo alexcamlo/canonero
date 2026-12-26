@@ -7,7 +7,7 @@ export function addRearMirror(truck: Truck, image: THREE.Texture) {
   const mirror = new THREE.Mesh(new THREE.PlaneGeometry(0.211, 0.059).rotateY(-Math.PI / 2),
     new THREE.MeshBasicMaterial({ map: image, color: 0xe7ebeb, fog: false }));
   mirror.name = 'rear-view';
-  mirror.position.set(0.357, 1.782, 0);
+  mirror.position.set(0.357, truck.racing ? 1.636 : 1.782, 0);
   const uv = mirror.geometry.attributes.uv;
   for (let i = 0; i < uv.count; i++) uv.setX(i, 0.96 - uv.getX(i) * 0.92);
   truck.visualBody.add(mirror);

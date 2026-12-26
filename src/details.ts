@@ -1,3 +1,4 @@
+import { detailDreadnought } from './dreadnought';
 import * as THREE from 'three';
 import { createCabin } from './cabin';
 import { fitEquipment } from './equipment';
@@ -116,6 +117,14 @@ function lamps(body: THREE.Group) {
 }
 
 export function detailTruck(truck: ReturnType<typeof createTruck>, scene: THREE.Scene) {
+  if (truck.racing) {
+    const update = detailDreadnought(truck);
+    const boards = fitEquipment(truck, scene);
+    return (light: number, inside: boolean, gear: number, rpm: number) => {
+      boards();
+      update(light, inside, gear, rpm);
+    };
+  }
   const dust = { value: truck.motion.dirt };
   const body = truck.visualBody;
   const paint = new THREE.MeshPhysicalMaterial({

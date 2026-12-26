@@ -66,7 +66,8 @@ export function decodeJourney(raw: string, seed: string): Journey | undefined {
       || !['chase', 'hood', 'driver'].includes(data.view)) return;
     if (!tuple(v.position, 3) || !tuple(v.rotation, 4) || Math.abs(Math.hypot(...v.rotation) - 1) > 0.01
       || !tuple(v.velocity, 3) || !tuple(v.angular, 3) || Math.hypot(...v.velocity) > 175 || Math.hypot(...v.angular) > 120
-      || !tuple(v.sinkage, 4) || !v.sinkage.every(unit) || !unit(v.dirt) || ![1, 2, 3, 4].includes(v.gear)
+      || !tuple(v.sinkage, 4) || !v.sinkage.every(unit) || !unit(v.dirt) || (v.vehicle !== undefined && v.vehicle !== 'canonero' && v.vehicle !== 'dreadnought')
+      || !Number.isInteger(v.gear) || v.gear < 1 || v.gear > (v.vehicle === 'dreadnought' ? 6 : 4)
       || !finite(v.steer) || Math.abs(v.steer) > 0.56) return;
     if (!Array.isArray(v.boards) || ![0, 2].includes(v.boards.length) || !v.boards.every((b) => point(b) && [b.y, b.yaw, b.slope].every(finite))
       || !Array.isArray(v.ruts) || !v.ruts.every((r) => tuple(r, 3) && Math.abs(r[2]) <= 1)) return;

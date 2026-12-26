@@ -88,7 +88,7 @@ export function createCameraRig(camera: THREE.PerspectiveCamera, truck: ReturnTy
     lens(inside ? 78 : 72, 0.034);
     // Reference the sprung shell so the view, dashboard and steering column
     // all move together even on a steep cross-slope.
-    if (inside) point.set(-0.138, 1.643 - bounce * 0.019, -0.357);
+    if (inside) point.set(-0.138, (truck.racing ? 1.546 : 1.643) - bounce * 0.019, -0.357);
     else point.set(0.95, 1.73 - bounce * 0.028, 0);
     camera.position.copy(truck.visualBody.localToWorld(point));
     sprung.getWorldQuaternion(orientation);

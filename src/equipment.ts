@@ -20,6 +20,10 @@ function recoveryBoard() {
 }
 
 export function fitEquipment(truck: ReturnType<typeof createTruck>, scene: THREE.Scene) {
+  if (truck.racing) {
+    const board = recoveryBoard();
+    return placedBoards(truck, scene, [board, board.clone()]);
+  }
   const kit = new Parts();
   const snorkel: Point[] = [[1.14, 1.271, 0.826], [1.086, 1.372, 0.854], [0.857, 1.429, 0.822],
     [0.464, 1.877, 0.701], [0.429, 1.994, 0.672], [0.443, 2.045, 0.672]];
@@ -49,13 +53,10 @@ export function fitEquipment(truck: ReturnType<typeof createTruck>, scene: THREE
   truck.visualBody.add(kit.mesh('expedition-equipment'));
   const board = recoveryBoard();
   const mounts = [board, board.clone()];
-  const placed = mounts.map((m, i) => {
+  mounts.forEach((m, i) => {
     m.rotation.z = Math.PI / 2;
     m.position.set(-2.741 - i * 0.047, 1.195, 0.272);
     truck.visualBody.add(m);
-    const copy = m.clone();
-    scene.add(copy);
-    return copy;
   });
   const clamps = new Parts();
   for (const sign of [-1, 1]) {
@@ -65,11 +66,19 @@ export function fitEquipment(truck: ReturnType<typeof createTruck>, scene: THREE
   const straps = clamps.mesh('spare-wheel-straps');
   truck.visualBody.add(straps);
 
+  const update = placedBoards(truck, scene, mounts.map(m => m.clone()));
   return () => {
+    update();
+    mounts.forEach((mount, i) => { mount.visible = !truck.boards[i]; });
     straps.visible = truck.boards.length === 0;
+  };
+}
+
+function placedBoards(truck: ReturnType<typeof createTruck>, scene: THREE.Scene, placed: THREE.Mesh[]) {
+  scene.add(...placed);
+  return () => {
     placed.forEach((board, i) => {
       const spot = truck.boards[i];
-      mounts[i].visible = !spot;
       board.visible = !!spot;
       if (!spot) return;
       board.position.set(spot.x, spot.y + 0.019, spot.z);

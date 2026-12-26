@@ -1,3 +1,5 @@
+import { rally, rallyDrive } from './rallyDrive';
+import { createDreadnought } from './dreadnought';
 import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 import type { Input } from './input';
@@ -41,16 +43,25 @@ export const TRUCK = {
   headlightAngle: 0.5, // rad, beam half-angle
 };
 
-const T = TRUCK;
-
 export type Board = { x: number; y: number; z: number; yaw: number; slope: number };
 export type BoardState = 'moving' | 'unsupported' | 'ready' | 'placed';
 export type TruckSave = {
+  vehicle?: 'canonero' | 'dreadnought';
   position: number[]; rotation: number[]; velocity: number[]; angular: number[];
   sinkage: number[]; dirt: number; gear: number; steer: number; ruts: Rut[]; boards: Board[];
 };
 
-export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THREE.Vector3, softnessAt: (x: number, z: number) => number, model: THREE.Group, saved?: TruckSave) {
+// Preserve the expedition and pose, including when pagehide saves again.
+export function switchTruck(snapshot: TruckSave): TruckSave {
+  return {
+    ...snapshot, vehicle: snapshot.vehicle === 'dreadnought' ? 'canonero' : 'dreadnought',
+    gear: 1, steer: 0, velocity: [0, 0, 0], angular: [0, 0, 0],
+  };
+}
+
+export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THREE.Vector3, softnessAt: (x: number, z: number) => number, model: THREE.Group | null, saved?: TruckSave) {
+  const racing = model === null;
+  const T = racing ? { ...TRUCK, ...rally } : TRUCK;
   const body = world.createRigidBody(
     RAPIER.RigidBodyDesc.dynamic().setTranslation(start.x, start.y, start.z).setCanSleep(false),
   );
@@ -89,7 +100,7 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
 
   // Body and physics-driven wheels share the interpolated chassis pose.
   const mesh = new THREE.Group();
-  const { body: visualBody, wheels } = createTruckModel(model, T);
+  const { body: visualBody, wheels } = model ? createTruckModel(model, T) : createDreadnought();
   const sprung = new THREE.Group();
   sprung.add(visualBody);
   mesh.add(sprung, ...wheels);
@@ -97,13 +108,13 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
   mesh.traverse((o) => {
     if (o instanceof THREE.Mesh && o.material instanceof THREE.MeshStandardMaterial && o.material.name === 'headlamp') headlamps.add(o.material);
   });
-  addTruckShadows(visualBody, wheels);
+  if (!racing) addTruckShadows(visualBody, wheels);
   scene.add(mesh);
 
   // Headlights, added after the shadow pass above: the sun/moon stays the only shadow caster.
   const beams = [-0.6, 0.6].map((z) => {
     const beam = new THREE.SpotLight(0xfff0d8, 0, 0, T.headlightAngle, 0.5, 1);
-    beam.position.set(2.3, 0.1, z);
+    beam.position.set(racing ? 2.15 : 2.3, 0.1, z);
     beam.target.position.set(20, -1.3, z * 2); // dipped onto the sand ahead
     sprung.add(beam, beam.target);
     return beam;
@@ -131,7 +142,7 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
   const currRot = new THREE.Quaternion();
   let steer = saved?.steer ?? 0;
   let gear = saved?.gear ?? 1;
-  let rpm = 0;
+  let rpm = 0, shiftTime = 0;
   const sinkage = saved?.sinkage.slice() ?? [0, 0, 0, 0];
   const ruts = createRuts(saved?.ruts);
   const boards = saved?.boards.slice() ?? [];
@@ -205,24 +216,39 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
     const velocity = body.linvel();
     const speed = forward().dot(velocity);
     if (boards.length && Math.hypot(prevPos.x - boards[0].x, prevPos.z - boards[0].z) > 5) boards.length = 0;
-    const box = shift(speed, gear);
-    gear = box.gear;
-    rpm = box.rpm;
+    let force: number;
+    if (racing) {
+      const box = rallyDrive(speed, gear);
+      shiftTime = box.gear !== gear ? 0.085 : Math.max(0, shiftTime - dt);
+      gear = box.gear;
+      rpm = box.rpm;
+      force = shiftTime > 0 ? 0 : box.force;
+      // Estimated CdA 1.25 m² and rear-biased aero load on the kicked tail.
+      const dynamic = 0.5 * 1.18 * speed * speed * dt;
+      body.applyImpulse(contact.copy(fwd).multiplyScalar(-Math.sign(speed) * dynamic * 1.25), true);
+      contact.set(-0.65, 0, 0).applyQuaternion(rot).add(prevPos);
+      body.applyImpulseAtPoint(normal.set(0, -dynamic * 0.48, 0).applyQuaternion(rot), contact, true);
+    } else {
+      const box = shift(speed, gear);
+      gear = box.gear;
+      rpm = box.rpm;
+      force = T.engineForce * box.driveForceMultiplier;
+    }
     const topSpeed = GEARBOX.topSpeed * THREE.MathUtils.lerp(T.airedTopSpeed, 1, pressure);
-    const force = T.engineForce * box.driveForceMultiplier;
     let engine = 0;
     const coasting = !input.throttle && !input.brake;
     let brake = coasting ? (Math.abs(speed) < 0.65 ? T.brakeForce : T.idleBrake) : 0;
     if (input.throttle > 0) {
       if (speed < -0.5) brake = input.throttle * T.brakeForce;
-      else engine = input.throttle * force * Math.max(0, 1 - (speed / topSpeed) ** 2);
+      else engine = input.throttle * force * (racing ? 1 : Math.max(0, 1 - (speed / topSpeed) ** 2));
     }
     if (input.brake > 0) {
       if (speed > 0.5) brake = input.brake * T.brakeForce;
       else engine = -input.brake * force * Math.max(0, 1 + speed / T.reverseSpeed);
     }
 
-    const target = (input.steer * T.maxSteer) / (1 + Math.abs(speed) / T.steerFalloff);
+    const steeringSpeed = Math.abs(speed) / T.steerFalloff;
+    const target = (input.steer * T.maxSteer) / (1 + steeringSpeed + (racing ? 0.72 * steeringSpeed ** 2 : 0));
     const steerRate = T.steerRate * THREE.MathUtils.lerp(T.airedSteerRate, 1, pressure);
     const steerDelta = THREE.MathUtils.clamp(target - steer, -steerRate * dt, steerRate * dt);
     steer += steerDelta;
@@ -259,7 +285,10 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
       vehicle.setWheelFrictionSlip(i, T.frictionSlip * grip);
       vehicle.setWheelSideFrictionStiffness(i, T.sideFrictionStiffness * THREE.MathUtils.lerp(T.airedSideGrip, 1, pressure));
       vehicle.setWheelSuspensionRestLength(i, T.suspensionRest - sinkage[i] * T.sinkDepth);
-      if (i < 2) vehicle.setWheelSteering(i, steer);
+      if (i < 2) {
+        const tangent = Math.tan(steer);
+        vehicle.setWheelSteering(i, racing ? Math.atan(tangent / (1 + wheelMounts[i][1] * tangent / (2 * T.wheelX))) : steer);
+      }
     }
     vehicle.updateVehicle(dt);
 
@@ -339,7 +368,7 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
     sprung.position.y = -0.035 * motion.impact;
     wheels.forEach((w, i) => {
       w.position.y = T.wheelY - (vehicle.wheelSuspensionLength(i) ?? T.suspensionRest) - sinkage[i] * T.sinkDepth;
-      w.scale.set(0.9 + 0.1 * pressure, 0.9 + 0.1 * pressure, 1); // flatter tyre, smaller radius
+      if (!racing) w.scale.set(0.9 + 0.1 * pressure, 0.9 + 0.1 * pressure, 1); // flatter tyre, smaller radius
       // Rapier reports positive travel along +X. The bottom of a wheel turning
       // about +Z must move toward −X to cancel that travel at the contact patch.
       w.rotation.set(0, vehicle.wheelSteering(i) ?? 0, tyres[i].extraRotation - (vehicle.wheelRotation(i) ?? 0), 'YXZ');
@@ -357,13 +386,13 @@ export function createTruck(world: RAPIER.World, scene: THREE.Scene, start: THRE
     const vec = (v: RAPIER.Vector) => [v.x, v.y, v.z];
     const q = body.rotation();
     return {
-      position: vec(body.translation()), rotation: [q.x, q.y, q.z, q.w],
+      vehicle: racing ? 'dreadnought' : 'canonero', position: vec(body.translation()), rotation: [q.x, q.y, q.z, q.w],
       velocity: vec(body.linvel()), angular: vec(body.angvel()),
       sinkage: [...sinkage], dirt: motion.dirt, gear, steer, ruts: ruts.snapshot(), boards: boards.slice(),
     };
   }
 
-  return { body, vehicle, mesh, visualBody, sprung, wheels, motion, tyres, boards, deploy, snapshot,
+  return { racing, body, vehicle, mesh, visualBody, sprung, wheels, motion, tyres, boards, deploy, snapshot,
     update, render, flip, reset, headlights, state: () => ({
       gear, rpm, sinkage: [...sinkage], boardState: boards.length ? 'placed' as const : placement(),
     }) };
